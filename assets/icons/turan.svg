@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254">
+  <title>Turan · Bozkır</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".22" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#a63322"/>
+      <stop offset=".48" stop-color="#7b2017"/>
+      <stop offset="1" stop-color="#4b0d10"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".27" cy="0" r=".85">
+      <stop stop-color="#cc5033" stop-opacity=".36"/>
+      <stop offset="1" stop-color="#cc5033" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sand" x2=".28" y2="1">
+      <stop stop-color="#ffe3c2"/>
+      <stop offset="1" stop-color="#f4d0aa"/>
+    </linearGradient>
+    <path id="background" d="M420 72H820C1074 72 1180 178 1180 432V831C1180 1085 1074 1191 820 1191H420C166 1191 60 1085 60 831V432C60 178 166 72 420 72Z"/>
+  </defs>
+  <use href="#background" fill="url(#tile)"/>
+  <use href="#background" fill="url(#light)"/>
+  <path fill="url(#sand)" fill-rule="evenodd" d="M315 646C351 622 383 585 393 553C368 478 365 383 417 301Q424 291 432 299C480 341 527 391 559 437C602 421 646 420 692 435C723 392 771 341 820 298Q828 292 834 301C884 370 881 476 855 554C870 592 900 625 932 646Q901 662 866 651C900 687 917 723 914 764Q882 742 847 736C866 775 861 811 840 846C837 821 826 801 805 802C778 804 737 826 720 845L697 903C692 919 667 943 651 955C643 962 608 961 599 956C582 944 557 920 550 907L528 846C506 825 466 805 442 802C425 801 413 815 408 845C386 813 383 774 400 736Q362 743 333 763C331 724 349 685 385 651Q350 663 315 646ZM431 376C416 429 413 468 425 523Q452 494 488 474Q466 424 431 376ZM820 376Q786 423 765 474Q799 495 824 523C838 471 838 427 820 376ZM475 628C517 633 547 634 563 651Q575 665 578 703C562 679 538 685 517 673C498 662 490 643 475 628ZM775 628C733 633 705 634 689 651Q677 667 675 703C690 681 716 685 736 672C754 661 761 643 775 628Z"/>
+</svg>

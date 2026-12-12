@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.turan.launcher</string>
+    <key>CFBundleName</key>
+    <string>Turan</string>
+    <key>CFBundleExecutable</key>
+    <string>turan</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>Turan.icns</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Turan sends commands to Finder and System Events when you run System Actions.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Turan reads your calendar to show upcoming events when you open Calendar.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Turan reads your calendar to show upcoming events when you open Calendar.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>Turan uses your approximate location to suggest a currency or show local weather when you use those features.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Turan uses your approximate location to suggest a currency or show local weather when you use those features.</string>
+</dict>
+</plist>

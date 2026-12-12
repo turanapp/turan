@@ -1,0 +1,25 @@
+# Rust and macOS build output
+/target/
+*.app/
+*.dmg
+*.dSYM/
+
+# macOS Finder metadata
+.DS_Store
+
+# Local environment and signing keys
+.env
+.env.*
+!.env.example
+!.env.sample
+*.key
+*.p8
+*.p12
+*.pfx
+*.pem
+
+# Local application databases and SQLite sidecars
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
