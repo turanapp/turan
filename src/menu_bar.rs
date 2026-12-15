@@ -21,7 +21,7 @@ pub fn install(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let show = MenuItem::new("Show", true, None);
     let settings = MenuItem::new("Settings", true, None);
-    let updates = can_check_updates.then(|| MenuItem::new("Check for Updates…", true, None));
+    let updates = can_check_updates.then(|| MenuItem::new("Check for Updates", true, None));
     let quit = MenuItem::new("Quit", true, None);
     let separator = PredefinedMenuItem::separator();
     let mut items: Vec<&dyn tray_icon::menu::IsMenuItem> = vec![&show, &settings];

@@ -2,7 +2,7 @@ use crate::appearance::Palette;
 use chrono::{Datelike, Local, NaiveDate};
 use std::{sync::Arc, time::Duration};
 
-use futures::{FutureExt, select_biased};
+use futures::{FutureExt, StreamExt, select_biased};
 use gpui::{
     App, ClipboardItem, Context, Div, Entity, FocusHandle, IntoElement, KeyBinding, ObjectFit,
     PromptLevel, Render, ScrollHandle, SharedString, Subscription, Task, Window, div, img, point,
@@ -31,7 +31,7 @@ use crate::{
     notes::{self, Notes, NotesCommand},
     performance::{self, Capacity, PerformanceCommand, Sample},
     performance_apps::{self, ApplicationSample, Rankings},
-    search::{ResultAction, SearchProvider, SearchResult, search},
+    search::{ResultAction, SearchProvider, SearchResult},
     shutdown::{self, ShutdownSchedule, ShutdownSearch},
     system_actions::SystemActions,
     weather::{self, Place, Query as WeatherQuery, Status as WeatherStatus, Weather},
@@ -207,6 +207,7 @@ pub struct Launcher {
     _input_subscription: Subscription,
     _clipboard_subscription: Subscription,
     _currency_subscription: Subscription,
+    _outside_click_task: Option<Task<()>>,
 }
 
 impl Launcher {
@@ -216,6 +217,21 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let outside_click_task = match crate::window_management::observe_outside_clicks(window) {
+            Ok((monitor, mut clicks)) => Some(cx.spawn_in(window, async move |this, cx| {
+                let _monitor = monitor;
+                if clicks.next().await.is_some() {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        cx.global_mut::<crate::Windows>().launcher = None;
+                        window.remove_window();
+                    });
+                }
+            })),
+            Err(error) => {
+                eprintln!("Couldn't monitor launcher dismissal: {error}");
+                None
+            }
+        };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
         let input_subscription = cx.subscribe_in(
             &input,
@@ -373,13 +389,15 @@ impl Launcher {
                     && this.force_quit_back.is_none()
                 {
                     let query = this.input.read(cx).value();
-                    this.results = search(&this.providers, query.as_str());
+                    this.results = this
+                        .applications
+                        .search_commands(&this.providers, query.as_str());
                     cx.notify();
                 }
             });
         })
         .detach();
-        let results = search(&providers, "");
+        let results = applications.search_commands(&providers, "");
         Self {
             providers,
             library_keyword: None,
@@ -423,6 +441,7 @@ impl Launcher {
             launching: false,
             copied: false,
             _input_subscription: input_subscription,
+            _outside_click_task: outside_click_task,
             _clipboard_subscription: clipboard_subscription,
             _currency_subscription: currency_subscription,
         }
@@ -1093,7 +1112,7 @@ impl Launcher {
                 WeatherMode::CitySearch => Vec::new(),
             }
         } else {
-            search(&self.providers, query)
+            self.applications.search_commands(&self.providers, query)
         };
         self.selected = 0;
         self.force_quit_confirmation = None;
@@ -1257,6 +1276,7 @@ impl Launcher {
         let Some(result) = self.results.get(self.selected) else {
             return;
         };
+        self.applications.record_command(result);
         let activate = match &result.action {
             ResultAction::CompleteCommandPath(path) => {
                 self.set_query(path.clone().into(), "Enter an optional path…", window, cx);
@@ -1283,12 +1303,18 @@ impl Launcher {
                     }
                 }
                 self.copied = true;
+                if self.previous_query.is_some() {
+                    self.paste_clipboard_selection(window, cx);
+                }
                 cx.notify();
                 return;
             }
             ResultAction::CopyImage(image) => {
                 cx.write_to_clipboard(ClipboardItem::new_image(image));
                 self.copied = true;
+                if self.previous_query.is_some() {
+                    self.paste_clipboard_selection(window, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -1458,6 +1484,19 @@ impl Launcher {
             });
         })
         .detach();
+    }
+
+    fn paste_clipboard_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::clipboard_paste::ClipboardPaste::prepare(
+            cx.global::<crate::LastWindowTarget>().0,
+        ) {
+            Ok(paste) => {
+                cx.global_mut::<crate::Windows>().launcher = None;
+                window.remove_window();
+                paste.start(cx);
+            }
+            Err(error) => self.launch_error = Some(format!("Copied to clipboard. {error}")),
+        }
     }
 
     fn run_action(
@@ -2854,7 +2893,9 @@ impl Render for Launcher {
                                 |hints| {
                                     hints.child(hint(
                                         palette, "↵",
-                                        if can_copy {
+                                        if can_copy && clipboard_mode {
+                                            "Paste"
+                                        } else if can_copy {
                                             "Copy"
                                         } else if matches!(
                                             selected_action,

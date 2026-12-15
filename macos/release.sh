@@ -14,9 +14,12 @@ Optional:
   TURAN_SPARKLE_FEED_URL     HTTPS appcast URL
   TURAN_SPARKLE_PUBLIC_KEY   Sparkle EdDSA public key (set together with the feed URL)
   TURAN_SPARKLE_ARCHIVE      Local copy of the pinned Sparkle distribution archive
+  TURAN_SPARKLE_DOWNLOAD_URL_PREFIX  HTTPS directory where the DMG will be published.
+                                     Enables signed appcast generation.
 
 The build number must be a positive integer larger than previous published builds.
 Output: target/macos/releases/Turan-<version>-<build>-<architecture>.dmg
+With appcast generation, both files go in target/macos/releases/<version>-<build>-<architecture>/.
 USAGE
 }
 
@@ -48,6 +51,7 @@ esac
 sparkle_enabled=false
 sparkle_feed=${TURAN_SPARKLE_FEED_URL:-}
 sparkle_key=${TURAN_SPARKLE_PUBLIC_KEY:-}
+sparkle_download_prefix=${TURAN_SPARKLE_DOWNLOAD_URL_PREFIX:-}
 if [ -n "$sparkle_feed" ] || [ -n "$sparkle_key" ]; then
     case "$sparkle_feed" in
         *[[:space:]]*) fail "The Sparkle feed URL must not contain whitespace." ;;
@@ -63,6 +67,20 @@ if [ -n "$sparkle_feed" ] || [ -n "$sparkle_key" ]; then
         fail "Set TURAN_SPARKLE_PUBLIC_KEY to the 32-byte base64 Sparkle public key."
     fi
     sparkle_enabled=true
+fi
+
+if [ -n "$sparkle_download_prefix" ]; then
+    [ "$sparkle_enabled" = true ] || fail "Appcast generation requires the Sparkle feed URL and public key."
+    case "$sparkle_download_prefix" in
+        *[[:space:]\?#]*) fail "The Sparkle download URL prefix must be a plain HTTPS directory URL." ;;
+        https://?*/) ;;
+        *) fail "The Sparkle download URL prefix must start with https:// and end with /." ;;
+    esac
+    download_host=${sparkle_download_prefix#https://}
+    download_host=${download_host%%/*}
+    case "$download_host" in
+        ""|*@*) fail "The Sparkle download URL prefix must contain a host and no credentials." ;;
+    esac
 fi
 
 if ! /usr/bin/security find-identity -v -p codesigning |
@@ -96,9 +114,19 @@ fi
 target_dir="$project_dir/target"
 output_dir="$target_dir/macos/releases"
 filename="Turan-$version-$build_number-$arch.dmg"
+appcast_name=
+if [ -n "$sparkle_download_prefix" ]; then
+    appcast_name="appcast-$arch.xml"
+    [ "${sparkle_feed##*/}" = "$appcast_name" ] ||
+        fail "The Sparkle feed URL for $arch must end in /$appcast_name."
+    output_dir="$output_dir/$version-$build_number-$arch"
+fi
 output="$output_dir/$filename"
 mkdir -p "$output_dir"
 [ ! -e "$output" ] || fail "Release already exists: $output."
+if [ -n "$appcast_name" ]; then
+    [ ! -e "$output_dir/$appcast_name" ] || fail "Appcast already exists: $output_dir/$appcast_name."
+fi
 
 stage=$(mktemp -d "$output_dir/.release.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -108,7 +136,7 @@ app="$image_root/Turan.app"
 info="$app/Contents/Info.plist"
 dmg="$stage/$filename"
 
-embed_sparkle() {
+prepare_sparkle() {
     sparkle_version=2.10.1
     expected_sha256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
     archive=${TURAN_SPARKLE_ARCHIVE:-}
@@ -121,9 +149,19 @@ embed_sparkle() {
     digest=$(/usr/bin/shasum -a 256 < "$archive")
     [ "${digest%% *}" = "$expected_sha256" ] || fail "Sparkle archive checksum does not match."
 
+    /usr/bin/tar -xf "$archive" -C "$stage" ./Sparkle.framework ./LICENSE
+    if [ -n "$appcast_name" ]; then
+        /usr/bin/tar -xf "$archive" -C "$stage" ./bin/generate_appcast ./bin/generate_keys
+        keychain_public_key=$("$stage/bin/generate_keys" --account dev.turan.launcher -p) ||
+            fail "Create the Turan Sparkle key in Keychain with generate_keys --account dev.turan.launcher."
+        [ "$keychain_public_key" = "$sparkle_key" ] ||
+            fail "TURAN_SPARKLE_PUBLIC_KEY does not match the Turan Sparkle key in Keychain."
+    fi
+}
+
+embed_sparkle() {
     frameworks="$app/Contents/Frameworks"
     mkdir -p "$frameworks" "$app/Contents/Resources"
-    /usr/bin/tar -xf "$archive" -C "$stage" ./Sparkle.framework ./LICENSE
     mv "$stage/Sparkle.framework" "$frameworks/"
     install -m 644 "$stage/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 
@@ -139,11 +177,13 @@ embed_sparkle() {
     /usr/bin/plutil -replace SUPublicEDKey -string "$sparkle_key" "$info"
     /usr/bin/plutil -replace SUVerifyUpdateBeforeExtraction -bool YES "$info"
     /usr/bin/plutil -replace SUEnableAutomaticChecks -bool NO "$info"
+    /usr/bin/plutil -replace SUEnableSystemProfiling -bool NO "$info"
 }
 
 printf 'Building Turan %s (%s) for %s\n' "$version" "$build_number" "$arch"
 set -- --locked --release --target "$target" --target-dir "$target_dir" --bin turan
 if [ "$sparkle_enabled" = true ]; then
+    prepare_sparkle
     set -- "$@" --features sparkle
 fi
 cargo build "$@"
@@ -189,6 +229,25 @@ fi
 /usr/bin/codesign --verify --strict "$dmg"
 /usr/bin/hdiutil verify "$dmg"
 
+if [ -n "$appcast_name" ]; then
+    printf 'Generating the signed Sparkle appcast.\n'
+    mkdir "$stage/updates"
+    ln "$dmg" "$stage/updates/$filename"
+    "$stage/bin/generate_appcast" \
+        --account dev.turan.launcher --download-url-prefix "$sparkle_download_prefix" \
+        --maximum-deltas 0 -o "$stage/$appcast_name" "$stage/updates"
+    enclosure="//*[local-name()='enclosure']"
+    signature=$(/usr/bin/xmllint --xpath "string($enclosure/@*[local-name()='edSignature'])" "$stage/$appcast_name")
+    url=$(/usr/bin/xmllint --xpath "string($enclosure/@url)" "$stage/$appcast_name")
+    [ -n "$signature" ] && [ "$url" = "$sparkle_download_prefix$filename" ] ||
+        fail "The appcast must contain an EdDSA-signed enclosure at the configured download URL."
+fi
+
 # Publish only the fully verified image and never overwrite an existing release.
 ln "$dmg" "$output" || fail "Could not write the verified release to $output."
 printf 'Release ready: %s\n' "$output"
+if [ -n "$appcast_name" ]; then
+    ln "$stage/$appcast_name" "$output_dir/$appcast_name" ||
+        fail "Could not write the signed appcast to $output_dir/$appcast_name."
+    printf 'Appcast ready: %s\n' "$output_dir/$appcast_name"
+fi

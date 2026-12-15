@@ -54,26 +54,54 @@ pub enum ResultAction {
     },
 }
 
+#[cfg(test)]
 pub fn search(providers: &[Box<dyn SearchProvider>], query: &str) -> Vec<SearchResult> {
+    search_with_usage(providers, query, None)
+}
+
+pub fn search_with_usage(
+    providers: &[Box<dyn SearchProvider>],
+    query: &str,
+    usage: Option<&crate::usage::UsageStore>,
+) -> Vec<SearchResult> {
     let mut results = Vec::new();
     for provider in providers {
         provider.search(query, &mut results);
     }
+    if let Some(store) = usage {
+        let snapshot = store.snapshot();
+        for result in &mut results {
+            if let Some(id) = result.command_usage_id() {
+                result.usage = snapshot.get(&id).copied().unwrap_or_default();
+            }
+        }
+    }
     let now = crate::usage::now_ms();
     results.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| {
-                right
-                    .usage
-                    .score_at(now)
-                    .total_cmp(&left.usage.score_at(now))
-            })
-            .then_with(|| right.usage.last_opened_at.cmp(&left.usage.last_opened_at))
-            .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+        // Providers use small score bonuses for query matching. On the home
+        // screen those bonuses must not override learned usage.
+        (if query.trim().is_empty() {
+            std::cmp::Ordering::Equal
+        } else {
+            right.score.cmp(&left.score)
+        })
+        .then_with(|| {
+            right
+                .usage
+                .score_at(now)
+                .total_cmp(&left.usage.score_at(now))
+        })
+        .then_with(|| right.usage.last_opened_at.cmp(&left.usage.last_opened_at))
+        .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
     });
     results
+}
+
+impl SearchResult {
+    pub fn command_usage_id(&self) -> Option<String> {
+        (self.kind == "Command" && !matches!(self.action, ResultAction::Info))
+            .then(|| format!("command:{}", self.title))
+    }
 }
 
 pub fn title_score(title: &str, query: &str) -> Option<u32> {

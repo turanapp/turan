@@ -3,6 +3,7 @@ mod applications;
 mod calculator;
 mod calendar;
 mod clipboard;
+mod clipboard_paste;
 mod command_icons;
 mod command_paths;
 mod currency;
@@ -34,7 +35,7 @@ mod window_management;
 use applications::Applications;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    WindowBounds, WindowHandle, WindowOptions, px, size,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, px, size,
 };
 use gpui_component::Root;
 
@@ -102,7 +103,7 @@ fn main() {
 }
 
 fn toggle_launcher(applications: &Applications, cx: &mut App) {
-    if let Some(handle) = cx.global::<Windows>().launcher {
+    if let Some(handle) = cx.global_mut::<Windows>().launcher.take() {
         if handle
             .update(cx, |_, window, _| window.remove_window())
             .is_ok()
@@ -139,6 +140,9 @@ fn open_launcher(applications: &Applications, cx: &mut App) {
             titlebar: None,
             is_resizable: false,
             is_minimizable: false,
+            // GPUI uses an NSPanel above normal windows, joining every Space
+            // and remaining available alongside full-screen applications.
+            kind: WindowKind::PopUp,
             ..Default::default()
         },
         |window, cx| {

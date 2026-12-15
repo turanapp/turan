@@ -138,6 +138,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_frequency_survives_restart_and_overrides_home_screen_bonuses() {
+        use crate::search::{SearchProvider, search_with_usage};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite3");
+        let providers: Vec<Box<dyn SearchProvider>> = vec![
+            Box::new(crate::calendar::CalendarCommand),
+            Box::new(crate::clipboard::ClipboardCommand),
+        ];
+        let store = UsageStore::open(&path).unwrap();
+        let results = search_with_usage(&providers, "", Some(&store));
+        let clipboard_id = results
+            .iter()
+            .find(|r| r.title == "Clipboard History")
+            .unwrap()
+            .command_usage_id()
+            .unwrap();
+        let calendar_id = results
+            .iter()
+            .find(|r| r.title == "Calendar")
+            .unwrap()
+            .command_usage_id()
+            .unwrap();
+        let now = now_ms();
+        for _ in 0..5 {
+            store.record_launch(&clipboard_id, now - 1000).unwrap();
+        }
+        store.record_launch(&calendar_id, now).unwrap();
+        drop(store);
+        let reopened = UsageStore::open(&path).unwrap();
+        assert_eq!(
+            search_with_usage(&providers, "", Some(&reopened))[0].title,
+            "Clipboard History"
+        );
+        // Explicit query relevance still wins over frequency.
+        assert_eq!(
+            search_with_usage(&providers, "calendar", Some(&reopened))[0].title,
+            "Calendar"
+        );
+    }
+
+    #[test]
     fn stores_counts_and_decayed_scores_across_connections_and_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("usage.sqlite3");

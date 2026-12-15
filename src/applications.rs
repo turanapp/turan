@@ -32,6 +32,23 @@ struct InstalledApp {
 }
 
 impl Applications {
+    pub fn search_commands(
+        &self,
+        providers: &[Box<dyn SearchProvider>],
+        query: &str,
+    ) -> Vec<SearchResult> {
+        crate::search::search_with_usage(providers, query, self.usage.as_deref())
+    }
+
+    pub fn record_command(&self, result: &SearchResult) {
+        if let Some(id) = result.command_usage_id()
+            && let Some(store) = &self.usage
+            && let Err(error) = store.record_launch(&id, now_ms())
+        {
+            eprintln!("Couldn't save command usage for {id}: {error}");
+        }
+    }
+
     pub fn discover() -> Self {
         let mut apps = Vec::new();
         let mut seen = std::collections::HashSet::new();

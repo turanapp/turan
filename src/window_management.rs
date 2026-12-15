@@ -17,6 +17,64 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::search::{ResultAction, SearchProvider, SearchResult, title_score};
 
+pub struct OutsideClickMonitor(Vec<objc2::rc::Retained<objc2::runtime::AnyObject>>);
+
+impl Drop for OutsideClickMonitor {
+    fn drop(&mut self) {
+        for monitor in &self.0 {
+            unsafe { objc2_app_kit::NSEvent::removeMonitor(monitor) };
+        }
+    }
+}
+
+pub fn observe_outside_clicks(
+    window: &gpui::Window,
+) -> io::Result<(
+    OutsideClickMonitor,
+    futures::channel::mpsc::UnboundedReceiver<()>,
+)> {
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    let handle = HasWindowHandle::window_handle(window)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err(io::Error::other("Turan’s native window is unavailable."));
+    };
+    let view = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
+    let native = view
+        .window()
+        .ok_or_else(|| io::Error::other("No native window"))?;
+    // Space changes can deactivate a panel without an outside click.
+    native.setHidesOnDeactivate(false);
+    let number = native.windowNumber();
+    let (sender, receiver) = futures::channel::mpsc::unbounded();
+    let mask =
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    let external_sender = sender.clone();
+    let global = block2::RcBlock::new(move |_: std::ptr::NonNull<NSEvent>| {
+        let _ = external_sender.unbounded_send(());
+    });
+    let local = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+        if unsafe { event.as_ref() }.windowNumber() != number {
+            let _ = sender.unbounded_send(());
+        }
+        event.as_ptr()
+    });
+    let mut monitors = Vec::new();
+    if let Some(token) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global) {
+        monitors.push(token);
+    }
+    if let Some(token) =
+        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
+    {
+        monitors.push(token);
+    }
+    if monitors.len() != 2 {
+        drop(OutsideClickMonitor(monitors));
+        return Err(io::Error::other("Couldn't monitor outside clicks."));
+    }
+    Ok((OutsideClickMonitor(monitors), receiver))
+}
+
 #[derive(Clone)]
 pub struct WindowManagement {
     target: Option<i32>,
@@ -442,7 +500,7 @@ fn destination(command: Command, window: Rect, screens: &[Screen]) -> io::Result
     Ok((position, false))
 }
 
-fn require_accessibility() -> io::Result<()> {
+pub(crate) fn require_accessibility() -> io::Result<()> {
     if unsafe { AXIsProcessTrusted() } {
         return Ok(());
     }
