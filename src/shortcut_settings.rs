@@ -98,9 +98,9 @@ impl Render for ShortcutSettings {
                     .min_h_0()
                     .overflow_y_scroll()
                     .border_1()
-                    .border_color(rgb(palette.border))
-                    .bg(rgb(palette.card))
-                    .rounded(px(7.))
+                    .border_color(palette.divider())
+                    .bg(palette.surface(palette.card))
+                    .rounded(px(12.))
                     .children(
                         self.commands
                             .iter()
@@ -123,9 +123,9 @@ impl Render for ShortcutSettings {
                                     .gap(px(8.))
                                     .cursor_pointer()
                                     .when(index == self.selected, |row| {
-                                        row.bg(rgb(palette.selected))
+                                        row.bg(palette.surface(palette.selected))
                                     })
-                                    .hover(|row| row.bg(rgb(palette.hover)))
+                                    .hover(|row| row.bg(palette.surface(palette.hover)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.select(index, window, cx)
                                     }))
@@ -205,9 +205,9 @@ fn button(palette: Palette, id: &'static str, title: &'static str) -> gpui::Stat
         .px(px(11.))
         .py(px(4.))
         .text_size(px(11.))
-        .rounded(px(5.))
-        .bg(rgb(palette.button))
+        .rounded_full()
+        .bg(palette.surface(palette.button))
         .cursor_pointer()
-        .hover(|button| button.bg(rgb(palette.button_hover)))
+        .hover(|button| button.bg(palette.surface(palette.button_hover)))
         .child(title)
 }

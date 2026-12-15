@@ -1630,7 +1630,7 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(px(12.))
                     .bg(rgb(background));
                 let initial = match &result.action {
                     ResultAction::ForceQuit(app) => app.name.chars().next(),
@@ -1658,18 +1658,20 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(12.))
-            .h(px(49.))
+            .h(px(52.))
             .flex_shrink_0()
             .px(px(10.))
-            .rounded(px(8.))
+            .rounded(px(12.))
             .border_1()
             .border_color(if selected {
-                rgb(palette.selection_border)
+                gpui::Hsla::from(rgb(palette.selection_border)).opacity(0.25)
             } else {
-                gpui::rgba(0x00000000)
+                gpui::transparent_black()
             })
-            .when(selected, |row| row.bg(rgb(palette.selected)))
-            .when(!selected, |row| row.hover(|row| row.bg(rgb(palette.hover))))
+            .when(selected, |row| row.bg(palette.surface(palette.selected)))
+            .when(!selected, |row| {
+                row.hover(|row| row.bg(palette.surface(palette.hover)))
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_result(index, cx);
@@ -1721,7 +1723,7 @@ impl Launcher {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(palette.background))
+            .bg(palette.surface(palette.background))
             .text_color(rgb(palette.text))
             .key_context("NoteEditor")
             .on_action(
@@ -1737,7 +1739,7 @@ impl Launcher {
                     .h(px(62.))
                     .px(px(22.))
                     .border_b_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .child(
                         div()
                             .text_size(px(16.))
@@ -1776,7 +1778,7 @@ impl Launcher {
                     .h(px(48.))
                     .px(px(22.))
                     .border_t_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .child(
                         div()
                             .min_w_0()
@@ -1816,7 +1818,7 @@ impl Launcher {
                                 keycap(palette, "Save  ⌘S")
                                     .id("save-note")
                                     .cursor_pointer()
-                                    .bg(rgb(palette.button))
+                                    .bg(palette.surface(palette.button))
                                     .text_color(rgb(palette.text))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_note(window, cx)
@@ -1892,7 +1894,7 @@ impl Launcher {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(palette.background))
+            .bg(palette.surface(palette.background))
             .text_color(rgb(palette.text))
             .key_context("SystemPerformance")
             .track_focus(&self.detail_focus)
@@ -1908,7 +1910,7 @@ impl Launcher {
                     .flex_none()
                     .px(px(22.))
                     .border_b_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .child(
                         div()
                             .flex()
@@ -2047,7 +2049,7 @@ impl Launcher {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(palette.background))
+            .bg(palette.surface(palette.background))
             .text_color(rgb(palette.text))
             .key_context("CalendarMonth")
             .track_focus(&self.detail_focus)
@@ -2084,7 +2086,7 @@ impl Launcher {
                     .flex_none()
                     .px(px(22.))
                     .border_b_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .child(
                         div()
                             .text_size(px(18.))
@@ -2162,13 +2164,13 @@ impl Launcher {
                                     .flex_1()
                                     .min_h_0()
                                     .border_t_1()
-                                    .border_color(rgb(palette.border))
+                                    .border_color(palette.divider())
                                     .children(days.into_iter().enumerate().map(|(column, day)| {
                                         div()
                                             .id(("calendar-day", week * 7 + column))
                                             .flex_1()
                                             .min_w_0()
-                                            .border_color(rgb(palette.border))
+                                            .border_color(palette.divider())
                                             .when(column > 0, |cell| cell.border_l_1())
                                             .when_some(day, |cell, day| {
                                                 let events: Vec<_> = view
@@ -2188,7 +2190,7 @@ impl Launcher {
                                                     .px(px(7.))
                                                     .py(px(CELL_PADDING_Y))
                                                     .when(day == date, |cell| {
-                                                        cell.bg(rgb(palette.selected))
+                                                        cell.bg(palette.surface(palette.selected))
                                                     })
                                                     .text_color(rgb(if day == today {
                                                         palette.accent
@@ -2198,7 +2200,9 @@ impl Launcher {
                                                         palette.muted
                                                     }))
                                                     .cursor_pointer()
-                                                    .hover(|cell| cell.bg(rgb(palette.hover)))
+                                                    .hover(|cell| {
+                                                        cell.bg(palette.surface(palette.hover))
+                                                    })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.change_month(
@@ -2270,7 +2274,7 @@ impl Launcher {
                     .flex_none()
                     .px(px(22.))
                     .border_t_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .text_size(px(12.))
                     .text_color(rgb(palette.muted))
                     .child(date.format("%A, %d %B %Y").to_string())
@@ -2291,8 +2295,8 @@ impl Launcher {
             .collect();
         let detail_focus = self.detail_focus.clone();
         Popover::new(("month-overflow", day.num_days_from_ce() as u32))
-            .bg(rgb(palette.raised))
-            .border_color(rgb(palette.border))
+            .bg(palette.surface(palette.raised))
+            .border_color(palette.divider())
             .on_open_change(move |open, window, _| {
                 if !open {
                     detail_focus.focus(window);
@@ -2333,7 +2337,7 @@ impl Launcher {
                                 div()
                                     .py(px(5.))
                                     .border_t_1()
-                                    .border_color(rgb(palette.border))
+                                    .border_color(palette.divider())
                                     .child(div().text_size(px(12.)).child(title.clone()))
                                     .child(
                                         div()
@@ -2365,7 +2369,7 @@ impl Launcher {
             .w(px(232.))
             .min_h_0()
             .border_l_1()
-            .border_color(rgb(palette.border))
+            .border_color(palette.divider())
             .child(
                 div()
                     .flex_none()
@@ -2412,7 +2416,7 @@ impl Launcher {
                         div()
                             .py(px(7.))
                             .border_b_1()
-                            .border_color(rgb(palette.border))
+                            .border_color(palette.divider())
                             .child(div().text_size(px(13.)).child(event.title.clone()))
                             .child(
                                 div()
@@ -2588,7 +2592,10 @@ impl Render for Launcher {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(palette.background))
+            .rounded(px(22.))
+            .border_1()
+            .border_color(gpui::Hsla::from(rgb(palette.selection_border)).opacity(0.22))
+            .bg(palette.surface(palette.background))
             .text_color(rgb(palette.text))
             .key_context("Turan")
             .on_action(cx.listener(|this, _: &CopyPreviewEntry, window, cx| {
@@ -2631,13 +2638,13 @@ impl Render for Launcher {
             .child(
                 div()
                     .flex()
-                    .h(px(71.))
+                    .h(px(82.))
                     .flex_none()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(22.))
+                    .gap(px(14.))
+                    .px(px(26.))
                     .border_b_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .child(
                         div()
                             .flex_none()
@@ -2676,7 +2683,7 @@ impl Render for Launcher {
                                 input.key_context("CommandPath")
                             })
                             .child(
-                                Input::new(&self.input).large().appearance(false).when_some(
+                                Input::new(&self.input).large().appearance(false).text_size(px(22.)).when_some(
                                     self.library_keyword
                                         .as_ref()
                                         .map(|(_, keyword)| keyword.clone()),
@@ -2689,7 +2696,7 @@ impl Render for Launcher {
                                                 .px(px(8.))
                                                 .py(px(3.))
                                                 .rounded(px(5.))
-                                                .bg(rgb(palette.selected))
+                                                .bg(palette.surface(palette.selected))
                                                 .text_color(rgb(palette.accent))
                                                 .text_size(px(12.))
                                                 .cursor_pointer()
@@ -2717,13 +2724,13 @@ impl Render for Launcher {
                     .justify_between()
                     .items_center()
                     .flex_none()
-                    .h(px(39.))
+                    .h(px(34.))
                     .px(px(24.))
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(palette.muted))
                     .child(heading)
-                    .child("TURAN"),
+                    .child("Turan"),
             )
             .when(
                 self.weather_view
@@ -2770,8 +2777,8 @@ impl Render for Launcher {
                             .min_w_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .px(px(12.))
-                            .pb(px(8.))
+                            .px(px(14.))
+                            .pb(px(10.))
                             .when(count == 0, |list| {
                                 list.child(
                                     div()
@@ -2813,15 +2820,15 @@ impl Render for Launcher {
                                 .flex_none()
                                 .min_h_0()
                                 .border_l_1()
-                                .border_color(rgb(palette.border))
+                                .border_color(palette.divider())
                                 .px(px(16.))
                                 .pb(px(12.))
                                 .child(
                                     div()
                                         .size_full()
                                         .overflow_hidden()
-                                        .rounded(px(8.))
-                                        .bg(rgb(palette.inset))
+                                        .rounded(px(12.))
+                                        .bg(palette.surface(palette.inset))
                                         .child(preview),
                                 ),
                         )
@@ -2837,7 +2844,7 @@ impl Render for Launcher {
                     .h(px(47.))
                     .px(px(22.))
                     .border_t_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .text_size(px(12.))
                     .text_color(rgb(palette.muted))
                     .child(
@@ -2868,7 +2875,7 @@ impl Render for Launcher {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(16.))
+                            .gap(px(8.))
                             .child(hint(palette, "↑ ↓", "Navigate"))
                             .when(has_path_suggestions, |hints| {
                                 hints.child(hint(palette, "Tab", "Complete path"))
@@ -3052,7 +3059,7 @@ fn forecast_preview(palette: Palette, days: &[weather::ForecastDay], dark: bool)
                 .gap(px(9.))
                 .h(px(54.))
                 .border_t_1()
-                .border_color(rgb(palette.border))
+                .border_color(palette.divider())
                 .child(
                     div()
                         .w(px(28.))
@@ -3113,9 +3120,9 @@ fn performance_ranking(
         .px(px(12.))
         .py(px(8.))
         .border_1()
-        .border_color(rgb(palette.border))
-        .rounded(px(9.))
-        .bg(rgb(palette.card))
+        .border_color(palette.divider())
+        .rounded(px(14.))
+        .bg(palette.surface(palette.card))
         .child(
             div()
                 .pb(px(5.))
@@ -3140,7 +3147,7 @@ fn performance_ranking(
                 .gap(px(6.))
                 .h(px(25.))
                 .border_t_1()
-                .border_color(rgb(palette.border))
+                .border_color(palette.divider())
                 .child(div().min_w_0().truncate().text_size(px(12.)).child(name))
                 .child(
                     div()
@@ -3166,10 +3173,10 @@ fn performance_metric(
         .min_w_0()
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(9.))
+        .rounded(px(14.))
         .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.card))
+        .border_color(palette.divider())
+        .bg(palette.surface(palette.card))
         .child(
             div()
                 .text_size(px(13.))
@@ -3188,7 +3195,7 @@ fn performance_metric(
                 .h(px(5.))
                 .rounded_full()
                 .overflow_hidden()
-                .bg(rgb(palette.track))
+                .bg(palette.surface(palette.track))
                 .when_some(percent, |bar, percent| {
                     bar.child(
                         div()
@@ -3209,14 +3216,20 @@ fn performance_metric(
 
 fn keycap(palette: Palette, label: &'static str) -> Div {
     div()
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_h(px(24.))
+        .px(px(9.))
+        .py(px(3.))
+        .rounded_full()
         .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.raised))
-        .text_color(rgb(palette.accent))
+        .border_color(palette.divider())
+        .bg(palette.surface(palette.raised))
+        .text_color(rgb(palette.text))
         .text_size(px(11.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .hover(|pill| pill.bg(palette.surface(palette.hover)))
         .child(SharedString::from(label))
 }
 
@@ -3224,7 +3237,18 @@ fn hint(palette: Palette, key: &'static str, label: &'static str) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .child(keycap(palette, key))
+        .gap(px(7.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded_full()
+        .bg(palette.surface(palette.raised))
+        .text_size(px(11.))
+        .text_color(rgb(palette.muted))
+        .child(
+            div()
+                .text_color(rgb(palette.text))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(key),
+        )
         .child(label)
 }

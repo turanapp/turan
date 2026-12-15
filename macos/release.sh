@@ -176,7 +176,7 @@ embed_sparkle() {
     /usr/bin/plutil -replace SUFeedURL -string "$sparkle_feed" "$info"
     /usr/bin/plutil -replace SUPublicEDKey -string "$sparkle_key" "$info"
     /usr/bin/plutil -replace SUVerifyUpdateBeforeExtraction -bool YES "$info"
-    /usr/bin/plutil -replace SUEnableAutomaticChecks -bool NO "$info"
+    /usr/bin/plutil -replace SUEnableAutomaticChecks -bool YES "$info"
     /usr/bin/plutil -replace SUEnableSystemProfiling -bool NO "$info"
 }
 

@@ -53,6 +53,7 @@ impl Appearance {
             Self::Dark => Theme::change(ThemeMode::Dark, None, cx),
             Self::Light => Theme::change(ThemeMode::Light, None, cx),
         }
+        apply_component_theme(cx);
     }
 }
 
@@ -100,8 +101,44 @@ fn sync_system(cx: &mut App) {
     };
     if Theme::global(cx).mode != mode {
         Theme::change(mode, None, cx);
+        apply_component_theme(cx);
         cx.refresh_windows();
     }
+}
+
+fn apply_component_theme(cx: &mut App) {
+    let palette = Palette::current(cx);
+    let theme = Theme::global_mut(cx);
+    // Root stays transparent; each screen and component supplies a surface.
+    theme.colors.background = gpui::transparent_black();
+    theme.radius = gpui::px(10.);
+    theme.radius_lg = gpui::px(14.);
+    let colors = &mut theme.colors;
+    colors.foreground = gpui::rgb(palette.text).into();
+    colors.muted_foreground = gpui::rgb(palette.muted).into();
+    colors.border = palette.divider();
+    colors.input = palette.divider();
+    colors.accent = palette.surface(palette.selected);
+    colors.accent_foreground = gpui::rgb(palette.text).into();
+    colors.caret = gpui::rgb(palette.accent).into();
+    colors.primary = palette.surface(palette.button);
+    colors.primary_hover = palette.surface(palette.button_hover);
+    colors.primary_active = palette.surface(palette.selected);
+    colors.primary_foreground = gpui::rgb(palette.text).into();
+    colors.secondary = palette.surface(palette.raised);
+    colors.secondary_hover = palette.surface(palette.hover);
+    colors.secondary_active = palette.surface(palette.selected);
+    colors.secondary_foreground = gpui::rgb(palette.text).into();
+    colors.muted = palette.surface(palette.inset);
+    colors.selection = palette.surface(palette.selected);
+    colors.ring = gpui::Hsla::from(gpui::rgb(palette.accent)).opacity(0.45);
+    // Floating menus need a stronger surface than the main glass panel.
+    colors.popover = gpui::Hsla::from(gpui::rgb(palette.card)).opacity(0.96);
+    colors.popover_foreground = gpui::rgb(palette.text).into();
+    colors.list = gpui::transparent_black();
+    colors.list_hover = palette.surface(palette.hover);
+    colors.list_active = palette.surface(palette.selected);
+    colors.list_active_border = palette.divider();
 }
 
 #[derive(Clone, Copy)]
@@ -138,21 +175,46 @@ impl Palette {
         }
     }
 
+    /// Shared translucent surfaces for every module; semantic colors stay solid.
+    pub fn surface(self, color: u32) -> gpui::Hsla {
+        let dark = self.background == Self::DARK.background;
+        let alpha = if color == self.background {
+            if dark { 0.28 } else { 0.20 }
+        } else if color == self.sidebar {
+            0.38
+        } else if color == self.button_hover {
+            0.75
+        } else if color == self.selected || color == self.button {
+            0.65
+        } else if color == self.inset {
+            0.32
+        } else if color == self.card {
+            if dark { 0.42 } else { 0.58 }
+        } else {
+            0.35
+        };
+        gpui::Hsla::from(gpui::rgb(color)).opacity(alpha)
+    }
+
+    pub fn divider(self) -> gpui::Hsla {
+        gpui::Hsla::from(gpui::rgb(self.border)).opacity(0.25)
+    }
+
     const DARK: Self = Self {
-        text: 0xe9edf7,
-        muted: 0x9da8be,
-        accent: 0xb4baff,
-        border: 0x292e3b,
-        background: 0x151923,
-        sidebar: 0x12151d,
-        card: 0x1b202b,
-        raised: 0x1d2230,
-        inset: 0x10141d,
-        selected: 0x242c44,
-        hover: 0x1e2331,
-        selection_border: 0x404a70,
-        button: 0x383f68,
-        button_hover: 0x444e80,
+        text: 0xf4f5f7,
+        muted: 0xb1b4bd,
+        accent: 0xb7d6ff,
+        border: 0x70757f,
+        background: 0x17191e,
+        sidebar: 0x1b1d23,
+        card: 0x30333b,
+        raised: 0x454a54,
+        inset: 0x15171c,
+        selected: 0x505764,
+        hover: 0x454a54,
+        selection_border: 0xe0e5ee,
+        button: 0x53647c,
+        button_hover: 0x657791,
         success: 0x9edbbb,
         error: 0xffabab,
         danger_background: 0x692e3b,
@@ -163,20 +225,20 @@ impl Palette {
     };
 
     const LIGHT: Self = Self {
-        text: 0x202637,
-        muted: 0x536079,
-        accent: 0x38449c,
-        border: 0xd5dbe7,
-        background: 0xf7f8fc,
-        sidebar: 0xedf0f7,
+        text: 0x202126,
+        muted: 0x606570,
+        accent: 0x1468cf,
+        border: 0xa6adb9,
+        background: 0xf5f6f8,
+        sidebar: 0xe9edf2,
         card: 0xffffff,
-        raised: 0xeef1f8,
-        inset: 0xeceff6,
-        selected: 0xdce4fc,
-        hover: 0xe8edf8,
-        selection_border: 0xa8b8e5,
-        button: 0xdce3f9,
-        button_hover: 0xcdd8f4,
+        raised: 0xe0e5ed,
+        inset: 0xdce1e8,
+        selected: 0xd5dce6,
+        hover: 0xdde1e7,
+        selection_border: 0x929cab,
+        button: 0xc8d7eb,
+        button_hover: 0xb4c9e4,
         success: 0x216346,
         error: 0xa22536,
         danger_background: 0xf9dce1,

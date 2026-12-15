@@ -160,7 +160,7 @@ impl LibrarySettings {
             .child(div().flex().flex_col().flex_1().min_h_0().gap(px(5.))
                 .child(div().px(px(2.)).text_size(px(11.)).text_color(rgb(palette.muted)).child("Saved entries"))
                 .child(div().id("saved-library-entries").flex_1().min_h_0().overflow_y_scroll()
-                    .border_1().rounded(px(7.)).border_color(rgb(palette.border)).bg(rgb(palette.card))
+                    .border_1().rounded(px(12.)).border_color(palette.divider()).bg(palette.surface(palette.card))
                     .when(entries.is_empty(), |list| list.child(
                         div().px(px(10.)).py(px(7.)).text_size(px(11.)).text_color(rgb(palette.muted))
                             .child("No saved entries")
@@ -170,12 +170,12 @@ impl LibrarySettings {
                         div().id(("library-entry", entry.id as u64))
                             .flex().items_center().justify_between().gap(px(8.))
                             .h(px(29.)).px(px(9.)).cursor_pointer().text_size(px(12.))
-                            .when(selected, |row| row.bg(rgb(palette.selected)))
-                            .when(!selected, |row| row.hover(|row| row.bg(rgb(palette.hover))))
+                            .when(selected, |row| row.bg(palette.surface(palette.selected)))
+                            .when(!selected, |row| row.hover(|row| row.bg(palette.surface(palette.hover))))
                             .child(div().min_w_0().truncate().child(entry.title.clone()))
                             .when(!entry.keyword.is_empty(), |row| row.child(
                                 div().max_w(px(126.)).truncate().px(px(5.)).rounded(px(3.))
-                                    .bg(rgb(palette.raised)).text_size(px(10.)).text_color(rgb(palette.muted))
+                                    .bg(palette.surface(palette.raised)).text_size(px(10.)).text_color(rgb(palette.muted))
                                     .child(entry.keyword.clone())
                             ))
                             .on_click(cx.listener(move |this, _, window, cx| {

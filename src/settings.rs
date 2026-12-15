@@ -120,6 +120,7 @@ impl SearchProvider for SettingsSearch {
 }
 
 pub struct Settings {
+    focus: gpui::FocusHandle,
     currency: Entity<Currency>,
     shortcuts: Entity<ShortcutSettings>,
     tab: Tab,
@@ -140,6 +141,8 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
         let currency = Currency::entity(cx);
         let initial = currency.read(cx).default_code();
         let codes = currency.read(cx).available_codes();
@@ -181,6 +184,7 @@ impl Settings {
             }
         });
         Self {
+            focus,
             currency,
             shortcuts,
             tab: Tab::General,
@@ -295,8 +299,15 @@ impl Render for Settings {
         let palette = Palette::current(cx);
         div()
             .size_full()
+            .relative()
             .flex()
-            .bg(rgb(palette.background))
+            .key_context("Settings")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &crate::CloseSettings, window, cx| {
+                cx.global_mut::<crate::Windows>().settings = None;
+                window.remove_window();
+            }))
+            .bg(palette.surface(palette.background))
             .text_color(rgb(palette.text))
             .text_size(px(12.))
             .line_height(px(17.))
@@ -308,10 +319,11 @@ impl Render for Settings {
                     .w(px(176.))
                     .gap(px(3.))
                     .px(px(9.))
-                    .py(px(14.))
-                    .bg(rgb(palette.sidebar))
+                    .pt(px(40.))
+                    .pb(px(14.))
+                    .bg(palette.surface(palette.sidebar))
                     .border_r_1()
-                    .border_color(rgb(palette.border))
+                    .border_color(palette.divider())
                     .children(
                         [
                             ("General", Tab::General),
@@ -339,11 +351,11 @@ impl Render for Settings {
                                     palette.muted
                                 }))
                                 .when(selected, |item| {
-                                    item.bg(rgb(palette.selected))
+                                    item.bg(palette.surface(palette.selected))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                 })
                                 .when(!selected, |item| {
-                                    item.hover(|item| item.bg(rgb(palette.hover)))
+                                    item.hover(|item| item.bg(palette.surface(palette.hover)))
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
                                 .child(tab.symbol().glyph(14., cx.theme().is_dark()))
@@ -359,12 +371,27 @@ impl Render for Settings {
                     .min_w_0()
                     .min_h_0()
                     .p(px(16.))
+                    .pt(px(40.))
                     .child(match self.tab {
                         Tab::General => self.general(cx).into_any_element(),
                         Tab::Shortcuts => self.shortcuts.clone().into_any_element(),
                         Tab::Library(Kind::Link) => self.links.render(cx).into_any_element(),
                         Tab::Library(Kind::Snippet) => self.snippets.render(cx).into_any_element(),
                         Tab::Library(Kind::Command) => self.commands.render(cx).into_any_element(),
+                    }),
+            )
+            .child(
+                // Keep the standard window controls in the glass surface and
+                // reserve an empty strip for dragging, without a second bar.
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(32.))
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
                     }),
             )
     }
@@ -379,10 +406,10 @@ pub(crate) fn settings_card(palette: Palette) -> gpui::Div {
         .flex()
         .flex_col()
         .gap(px(8.))
-        .rounded(px(8.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.card))
+        .border_color(palette.divider())
+        .bg(palette.surface(palette.card))
         .p(px(12.))
 }
 
