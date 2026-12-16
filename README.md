@@ -2,6 +2,8 @@
 
 Turan is a keyboard-first launcher for macOS. Press **Option + Space** to open apps, find files, and run everyday actions from one search bar.
 
+<img width="812" height="612" alt="image" src="https://github.com/user-attachments/assets/01a3948b-f810-4ee6-9945-ffc430fe191e" />
+
 Use Turan to search your clipboard history, take quick notes, save links and snippets, move windows, and check your calendar. It also includes a calculator, currency conversion, and weather forecasts.
 
 Clipboard history and notes stay on your Mac. Weather and exchange rates use online services. Sharing your approximate location for weather is optional.
