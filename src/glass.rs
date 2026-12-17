@@ -1,11 +1,7 @@
 use std::io;
 
 use gpui::{Window, WindowBackgroundAppearance};
-use objc2::{
-    MainThreadMarker, msg_send,
-    rc::Retained,
-    runtime::{AnyClass, AnyObject},
-};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyClass};
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -22,14 +18,6 @@ pub fn install(window: &Window) -> io::Result<()> {
     let renderer = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
     let content =
         unsafe { renderer.superview() }.ok_or_else(|| io::Error::other("No content view"))?;
-    content.setWantsLayer(true);
-    let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&content, layer] };
-    if let Some(layer) = layer {
-        unsafe {
-            let _: () = msg_send![&layer, setCornerRadius: 22.0_f64];
-            let _: () = msg_send![&layer, setMasksToBounds: true];
-        }
-    }
     let Some(class) = AnyClass::get(c"NSGlassEffectView") else {
         return Ok(());
     };
@@ -44,7 +32,10 @@ pub fn install(window: &Window) -> io::Result<()> {
     // Regular material keeps text readable over both light and dark desktops.
     unsafe {
         let _: () = msg_send![&glass, setStyle: 0_isize];
-        let _: () = msg_send![&glass, setCornerRadius: 22.0_f64];
+        // The native window owns the outer shape and clips the full-size
+        // material. A second rounded glass edge produces a mismatched rim,
+        // especially with Tahoe's continuous window corners.
+        let _: () = msg_send![&glass, setCornerRadius: 0.0_f64];
         let _: () =
             msg_send![&content, addSubview: &*glass, positioned: -1_isize, relativeTo: renderer];
         // AppKit manages the content's placement and contrast within the glass.
