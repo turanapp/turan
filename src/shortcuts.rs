@@ -20,6 +20,7 @@ pub struct Shortcuts {
     database: Option<Connection>,
     configured: HashMap<String, HotKey>,
     active: HashMap<String, HotKey>,
+    suspended: HashMap<String, HotKey>,
 }
 
 impl Global for Shortcuts {}
@@ -34,6 +35,7 @@ pub fn start(cx: &mut App, toggle_launcher: impl Fn(&mut App) + 'static) {
         database: None,
         configured: HashMap::from([(LAUNCHER.into(), default_launcher())]),
         active: HashMap::new(),
+        suspended: HashMap::new(),
     };
     match database_path()
         .map_err(|error| error.to_string())
@@ -105,12 +107,42 @@ pub fn start(cx: &mut App, toggle_launcher: impl Fn(&mut App) + 'static) {
 }
 
 impl Shortcuts {
+    // Carbon consumes registered shortcuts before GPUI can record them.
+    pub fn suspend(&mut self) -> Result<(), String> {
+        let manager = self
+            .manager
+            .as_ref()
+            .ok_or("Global shortcuts are unavailable.")?;
+        for (id, key) in self.active.clone() {
+            if let Err(error) = manager.unregister(key) {
+                self.resume();
+                return Err(format!("Couldn't start recording: {error}"));
+            }
+            self.active.remove(&id);
+            self.suspended.insert(id, key);
+        }
+        Ok(())
+    }
+
+    pub fn resume(&mut self) {
+        for (id, key) in self.suspended.drain() {
+            if let Some(manager) = &self.manager {
+                match manager.register(key) {
+                    Ok(()) => {
+                        self.active.insert(id, key);
+                    }
+                    Err(error) => eprintln!("Couldn't restore {id}: {error}"),
+                }
+            }
+        }
+    }
+
     pub fn text(&self, id: &str) -> Option<String> {
         self.configured.get(id).copied().map(display)
     }
 
     pub fn active(&self, id: &str) -> bool {
-        self.active.contains_key(id)
+        self.active.contains_key(id) || self.suspended.contains_key(id)
     }
 
     pub fn save(&mut self, id: &str, input: &str) -> Result<(), String> {
@@ -192,6 +224,54 @@ impl Shortcuts {
     }
 }
 
+/// Convert GPUI key names, ignoring the typed Option character.
+pub fn recorded_shortcut(stroke: &gpui::Keystroke) -> Result<String, String> {
+    if stroke.modifiers.function {
+        return Err("The Fn modifier is not supported.".into());
+    }
+    // GPUI folds Shift into punctuation (e.g. Shift+1 becomes "!").
+    let (key, shifted) = match stroke.key.as_str() {
+        "!" => ("1", true),
+        "@" => ("2", true),
+        "#" => ("3", true),
+        "$" => ("4", true),
+        "%" => ("5", true),
+        "^" => ("6", true),
+        "&" => ("7", true),
+        "*" => ("8", true),
+        "(" => ("9", true),
+        ")" => ("0", true),
+        "_" => ("Minus", true),
+        "+" => ("Equal", true),
+        "{" => ("BracketLeft", true),
+        "}" => ("BracketRight", true),
+        "|" => ("Backslash", true),
+        ":" => ("Semicolon", true),
+        "\"" => ("Quote", true),
+        "<" => ("Comma", true),
+        ">" => ("Period", true),
+        "?" => ("Slash", true),
+        "~" => ("Backquote", true),
+        "-" => ("Minus", false),
+        "=" => ("Equal", false),
+        key => (key, false),
+    };
+    let mut parts = Vec::new();
+    for (pressed, name) in [
+        (stroke.modifiers.control, "Control"),
+        (stroke.modifiers.alt, "Option"),
+        (stroke.modifiers.shift || shifted, "Shift"),
+        (stroke.modifiers.platform, "Command"),
+    ] {
+        if pressed {
+            parts.push(name);
+        }
+    }
+    parts.push(key);
+    let key = parse(&parts.join("+"))?;
+    Ok(display(key))
+}
+
 fn default_launcher() -> HotKey {
     HotKey::new(Some(Modifiers::ALT), Code::Space)
 }
@@ -260,6 +340,102 @@ fn open(path: &Path) -> rusqlite::Result<(Connection, HashMap<String, HotKey>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stroke(key: &str, modifiers: gpui::Modifiers) -> gpui::Keystroke {
+        gpui::Keystroke {
+            key: key.into(),
+            modifiers,
+            key_char: Some("ignored".into()),
+        }
+    }
+
+    #[test]
+    fn records_modifiers_and_unmodified_keys() {
+        let all = gpui::Modifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            platform: true,
+            ..Default::default()
+        };
+        for (key, expected) in [
+            ("a", "A"),
+            ("7", "7"),
+            ("left", "Left"),
+            ("space", "Space"),
+            ("-", "Minus"),
+            ("=", "Equal"),
+            ("f12", "F12"),
+        ] {
+            let captured = recorded_shortcut(&stroke(key, all)).unwrap();
+            assert_eq!(captured, format!("Control+Option+Shift+Command+{expected}"));
+            assert!(parse(&captured).is_ok());
+        }
+        assert_eq!(
+            recorded_shortcut(&stroke(
+                "space",
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            ))
+            .unwrap(),
+            "Option+Space"
+        );
+    }
+
+    #[test]
+    fn restores_shift_folded_into_punctuation() {
+        for (key, expected) in [("!", "1"), ("+", "Equal"), ("?", "Slash"), ("_", "Minus")] {
+            assert_eq!(
+                recorded_shortcut(&stroke(
+                    key,
+                    gpui::Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    }
+                ))
+                .unwrap(),
+                format!("Shift+Command+{expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unmodified_shift_only_fn_and_unsupported_keys() {
+        assert!(recorded_shortcut(&stroke("a", Default::default())).is_err());
+        assert!(
+            recorded_shortcut(&stroke(
+                "a",
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            ))
+            .is_err()
+        );
+        assert!(
+            recorded_shortcut(&stroke(
+                "a",
+                gpui::Modifiers {
+                    function: true,
+                    platform: true,
+                    ..Default::default()
+                }
+            ))
+            .is_err()
+        );
+        assert!(
+            recorded_shortcut(&stroke(
+                "unknown",
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            ))
+            .is_err()
+        );
+    }
 
     #[test]
     fn shortcuts_round_trip_and_require_a_modifier() {
