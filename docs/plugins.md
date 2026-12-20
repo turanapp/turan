@@ -4,7 +4,8 @@ Turan loads local plugins without recompiling the application. A plugin is a
 folder with a manifest and an executable or script. API version 1 provides keyword
 commands, dynamic search results, native list/detail/form/chat screens, per-plugin
 settings, and copy, URL, script, and navigation actions. It does not provide
-arbitrary widgets, HTML/webviews, background services, or a marketplace.
+arbitrary widgets, HTML/webviews or persistent plugin background services.
+Official discovery and public GitHub release installation are provided by the host.
 
 ## Try the examples
 
@@ -24,13 +25,13 @@ The Hello Turan example below uses Python to demonstrate the JSON protocol.
        plugin.py
    ```
 
-4. Click **Reload Plugins**, then enable **Hello Turan**. New plugins are disabled
+4. In **Installed**, click **Reload Local Plugins**, then enable **Hello Turan**. New plugins are disabled
    by default; discovery and reload never execute their scripts.
 5. Open the launcher and type `hello Ada`. Select a result to copy the greeting,
    open documentation, or save `last-greeting.txt` inside the plugin's folder.
 
 Enablement persists across restarts. Disable a plugin in Settings to stop future
-queries. To uninstall, disable it, remove its folder, and reload. Reload after
+queries. Both local and managed installations have a **Remove** action in Installed. Removal disables the plugin, retains its data and credentials, and archives its folder for recovery. Reload after
 adding or updating a manifest. Scripts are read on each invocation, so script
 changes take effect on the next request. Moving a plugin to a different canonical
 path requires enabling it again. The same id at the same path keeps its enabled
@@ -69,7 +70,7 @@ Create `turan-plugin.json` in your plugin folder:
 | `entrypoint` | Array of 1–32 strings: executable followed by literal arguments. Each string is nonempty, at most 4096 bytes, with no NUL. |
 | `timeout_ms` | Optional integer, defaults to `2000`. Allowed range: `100`–`120000`. Applies separately to queries and actions. |
 | `commands` | Array of 1–16 command definitions. |
-| command `id` | Stable id, unique within this plugin. Sent to the script. |
+| command `id` | Stable id, unique within this plugin. Sent to the script and used with the plugin id for usage ranking; keep it stable across releases. |
 | command `title` | Required nonblank string, at most 200 bytes. Shown in launcher search. |
 | command `keyword` | Unique across installed plugins. Starts an explicit plugin query. |
 | command `description` | Optional string, at most 1000 bytes. |
@@ -341,16 +342,72 @@ defaults with a diagnostic. Save the new settings to replace the old values.
 
 ## Publishing first-party and community plugins
 
-The same API is used for Turan-maintained and community plugins. Keep each plugin
-in a separate folder or repository, give it a stable namespaced id (for example
-`turan.greetings`), increment its version, and publish a tagged source archive or
-a ZIP containing the plugin folder. Include runtime requirements and installation
-instructions. Compiled Rust plugins can ship an appropriate macOS executable as
-their entrypoint; users then need no Python or JavaScript runtime.
+The same API is used for Turan-maintained and community plugins. Official status comes from the app's configured registry, never from a manifest field.
 
-API v1 uses manual download, folder installation, and reload. A catalog,
-automatic updates, package signatures, and verified publisher badges are not
-implemented; manifest text alone does not establish an official publisher.
+### Install and update in Turan
+
+**Settings → Plugins** has three tabs:
+
+- **Discover** loads the official HTTPS registry. Entries without a published release are listed as unavailable.
+- **Installed** provides enable/disable, Configure, per-plugin Check Updates and Remove for all plugins, plus Review Update and Previous Version when available. Local official plugins can resolve their source from the curated registry; other local plugins can connect a GitHub repository after an ID-matched release review. The same version can be adopted once to connect a local installation.
+- **Add from GitHub** accepts `https://github.com/owner/repository` for a public repository. It resolves the latest stable GitHub Release, shows source, version, release notes and declared access, then waits for explicit confirmation. It does not clone or compile source or run installer scripts.
+
+New managed installations are disabled until enabled by the user. Updates preserve enablement and require explicit confirmation. Removal disables the plugin and preserves settings, Keychain credentials and data. The entire package and any previous version are archived under `plugin-removed/`, including custom files from manual installations. Previous Version swaps back to the last installed package and disables it for review. Data is not rolled back: plugins must maintain data-format compatibility.
+
+Update checks run on the first render of Plugin Settings, every six hours while the settings entity exists, and when **Check Updates** is clicked. They download metadata only; packages are downloaded only after confirmation. Offline or rate-limit errors do not prevent existing plugins from running. There is no automatic update installation or package signing in this version.
+
+### Release format (schema version 1)
+
+Publish a stable SemVer tag (for example `v1.2.0`) with a release asset named `turan-release.json`. Embed the complete, exact `turan-plugin.json` as `manifest`:
+
+```json
+{
+  "schema_version": 1,
+  "manifest": {
+    "api_version": 1,
+    "id": "example.translator",
+    "name": "Translator",
+    "version": "1.2.0",
+    "description": "Translate text",
+    "permissions": ["network:api.example.com", "storage:plugin-data"],
+    "entrypoint": ["./translator"],
+    "commands": [{"id": "translate", "title": "Translate", "keyword": "translator"}]
+  },
+  "targets": {
+    "aarch64-apple-darwin": {
+      "asset": "translator-1.2.0-aarch64-apple-darwin.zip",
+      "sha256": "<64 hexadecimal characters computed from the final ZIP>",
+      "size": 12345
+    }
+  }
+}
+```
+
+The checksum and size above are illustrative; generate both from the actual package. Optional `permissions` are at most 20 short strings. They describe access for user review and are **not enforced capabilities**: a plugin still runs with the user's account access. New declarations are highlighted on update review.
+
+Supported targets are `aarch64-apple-darwin` and `x86_64-apple-darwin`. Omit unsupported architectures. The manifest version must equal the release tag's version, and both metadata and package assets must belong to the same repository and release. Stable updates use numerical SemVer ordering; ordinary installs cannot downgrade or switch the installed repository.
+
+The ZIP has a **flat package root**, with `turan-plugin.json` and an executable relative entrypoint (`./translator`). Include runtime resources under that root. Mark the executable with Unix execute bits. Native binaries avoid interpreter requirements; bundled scripts may use a shebang but Turan does not install their runtime. Source archives are not install packages.
+
+Limits are 1 MiB for registry/release JSON, 64 MiB compressed package, 256 MiB expanded contents and 256 ZIP entries. Traversal, absolute paths, links, special files, duplicate paths, hidden files, `.state` and the host's receipt filename are rejected. The downloaded size and SHA-256 must match metadata, and the extracted manifest must exactly equal the reviewed manifest. Checksums detect corruption; they do not independently authenticate a repository owner.
+
+### Data and installation lifecycle
+
+Managed packages live in `~/Library/Application Support/Turan/plugins/<id>/`. Existing local folders retain their original path when adopted by a same-version or newer managed release, keeping SQLite and Keychain identities stable. An installation receipt records the repository and version. A retained installation record keeps the original folder on reinstall so settings, credentials and data reconnect to the same identity. Other plugins' IDs and command keywords cannot be overwritten.
+
+Persistent data lives outside the package in `~/Library/Application Support/Turan/plugin-data/<folder>/` (mode 0700). Managed processes receive `TURAN_PLUGIN_DATA_DIR` pointing there; store persistent files inside that directory. Existing `.state` directories are migrated to its `state/` subdirectory and replaced with a compatibility link. Arbitrary files written elsewhere inside a package are not automatically treated as data; migrate such files explicitly before adopting managed installation. Manual-folder processes do not receive this environment variable.
+
+Updates stage and validate the new package, then use an atomic macOS directory swap. The previous package is kept in `plugin-backups/<folder>/`; no plugin executable runs during installation. A failed validation leaves the active package intact. Data and credentials survive removal, and retained data remains bound to its original repository to prevent a new source from reusing it silently. Remove saved keys through Configure before uninstalling if you want to delete credentials.
+
+### Official registry
+
+The configured endpoint is `https://turanapp.github.io/registry/registry.json`. Its separate project lives outside this repository. This endpoint must be published before Discover can load official listings; GitHub installation works independently.
+
+```json
+{"schema_version":1,"plugins":[{"id":"example.translator","name":"Translator","description":"Translate text","repository":"https://github.com/owner/translator","available":false}]}
+```
+
+Set `available: true` only after publishing compatible release assets. Official installation additionally checks that the release's manifest ID matches the curated entry. The app does not infer official status from an ID prefix or GitHub owner. See [GitHub's release API documentation](https://docs.github.com/en/rest/releases/releases) for the stable-release source used by the installer.
 
 ## Errors, limits, and trust
 
@@ -369,7 +426,7 @@ implemented; manifest text alone does not establish an official publisher.
   enabled plugin. Output and runtime limits do not restrict filesystem or network
   access and cannot contain a deliberately escaping process.
 - Turan does not install interpreters, download dependencies, or automatically
-  install/update plugins. Plugin authors must state runtime requirements.
+  install updates without user confirmation. Plugin authors must state runtime requirements.
 
 ## Develop and test
 

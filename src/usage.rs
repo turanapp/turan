@@ -33,7 +33,7 @@ impl UsageStore {
         Ok(Self::open(&crate::storage::database_path()?)?)
     }
 
-    fn open(path: &Path) -> rusqlite::Result<Self> {
+    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_millis(500))?;
         connection.execute_batch(

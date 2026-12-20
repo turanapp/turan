@@ -62,6 +62,7 @@ impl SearchProvider for SystemActions {
                 symbol,
                 kind: "Command",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: if script == EMPTY_TRASH_SCRIPT {
                     ResultAction::EmptyTrash

@@ -44,6 +44,9 @@ pub struct Manifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    /// Declared access for installation review; not an OS sandbox.
+    #[serde(default)]
+    pub permissions: Vec<String>,
     pub entrypoint: Vec<String>,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
@@ -314,7 +317,7 @@ fn required_text(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.contains('\0')
 }
 
-fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     crate::plugin_form::validate_fields(&manifest.preferences)?;
     if manifest.api_version != API_VERSION {
         return Err("Unsupported api_version; expected 1.".into());
@@ -324,6 +327,11 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         || !required_text(&manifest.version, 100)
     {
         return Err("Supply a valid id, name, and version.".into());
+    }
+    if manifest.permissions.len() > 20
+        || manifest.permissions.iter().any(|p| !required_text(p, 200))
+    {
+        return Err("Use at most 20 short permission descriptions.".into());
     }
     if manifest.description.len() > 1000 || !(100..=120_000).contains(&manifest.timeout_ms) {
         return Err("Description is too long or timeout_ms is outside 100–120000.".into());
@@ -376,7 +384,12 @@ fn discover(root: &Path) -> Catalog {
     let mut paths = Vec::new();
     for entry in entries {
         match entry {
-            Ok(entry) if entry.path().is_dir() => paths.push(entry.path()),
+            Ok(entry)
+                if entry.path().is_dir()
+                    && !entry.file_name().to_string_lossy().starts_with('.') =>
+            {
+                paths.push(entry.path())
+            }
             Ok(_) => {}
             Err(error) => catalog.errors.push(error.to_string()),
         }
@@ -465,20 +478,25 @@ impl SearchProvider for PluginSearch {
                 let score = title_score(&command.title.to_lowercase(), &query)
                     .max(title_score(&command.keyword, &query));
                 if let Some(score) = score {
-                    results.push(result(
-                        command.title.clone(),
-                        format!("{} · {}", plugin.manifest.name, command.keyword),
-                        score,
-                        match &command.view_id {
-                            Some(id) => ResultAction::OpenPluginView(PluginQuery {
-                                plugin: plugin.clone(),
-                                command: command.id.clone(),
-                                query: String::new(),
-                                view_id: Some(id.clone()),
-                            }),
-                            None => ResultAction::CompletePluginCommand(command.keyword.clone()),
-                        },
-                    ));
+                    results.push(
+                        result(
+                            command.title.clone(),
+                            format!("{} · {}", plugin.manifest.name, command.keyword),
+                            score,
+                            match &command.view_id {
+                                Some(id) => ResultAction::OpenPluginView(PluginQuery {
+                                    plugin: plugin.clone(),
+                                    command: command.id.clone(),
+                                    query: String::new(),
+                                    view_id: Some(id.clone()),
+                                }),
+                                None => {
+                                    ResultAction::CompletePluginCommand(command.keyword.clone())
+                                }
+                            },
+                        )
+                        .with_usage_id(command_usage_id(&plugin.manifest.id, &command.id)),
+                    );
                 }
             }
         }
@@ -850,12 +868,15 @@ impl PluginQuery {
                     }))
                 }
             };
-            results.push(result(
-                item.title,
-                format!("{} · {}", self.plugin.manifest.name, item.subtitle),
-                450,
-                action,
-            ));
+            results.push(
+                result(
+                    item.title,
+                    format!("{} · {}", self.plugin.manifest.name, item.subtitle),
+                    450,
+                    action,
+                )
+                .with_usage_id(command_usage_id(&self.plugin.manifest.id, &self.command)),
+            );
         }
         Ok(results)
     }
@@ -863,6 +884,10 @@ impl PluginQuery {
 
 pub fn notice(message: impl Into<String>) -> SearchResult {
     result(message.into(), "Plugin".into(), 0, ResultAction::Info)
+}
+
+fn command_usage_id(plugin: &str, command: &str) -> String {
+    format!("plugin:{plugin}:{command}")
 }
 
 fn result(title: String, subtitle: String, score: u32, action: ResultAction) -> SearchResult {
@@ -873,6 +898,7 @@ fn result(title: String, subtitle: String, score: u32, action: ResultAction) -> 
         symbol: Symbol::Terminal,
         kind: "Plugin",
         score,
+        usage_id: None,
         usage: Default::default(),
         action,
     }
@@ -972,6 +998,14 @@ fn run_process_inner(
         PathBuf::from(program)
     };
     let mut command = Command::new(executable);
+    if plugin.directory.join(".turan-install.json").is_file() {
+        command.env(
+            "TURAN_PLUGIN_DATA_DIR",
+            crate::plugin_install::data_directory(&plugin.directory),
+        );
+    } else {
+        command.env_remove("TURAN_PLUGIN_DATA_DIR");
+    }
     // GUI apps don't inherit an interactive shell's PATH. No shell expansion is used.
     let mut paths = vec![
         PathBuf::from("/opt/homebrew/bin"),
@@ -1664,5 +1698,116 @@ mod tests {
         assert!(worker.join().unwrap().contains("cancelled"));
         std::thread::sleep(Duration::from_millis(1100));
         assert!(!directory.join("leaked").exists());
+    }
+    #[test]
+    fn plugin_command_ranking_persists_and_survives_renames_without_title_collisions() {
+        use crate::search::search_with_usage;
+        use crate::usage::{UsageStore, now_ms};
+        let root = tempdir().unwrap();
+        let mut deepseek = manifest("turan.deepseek", "deepseek");
+        deepseek["commands"] = json!([
+            {"id":"chat","title":"DeepSeek Chat","keyword":"deepseek","view_id":"chat"},
+            {"id":"translate","title":"DeepSeek Translate","keyword":"ai-translate","view_id":"translate"}
+        ]);
+        let directory = install(root.path(), "deepseek", deepseek.clone());
+        let mut other = manifest("another.plugin", "other-chat");
+        other["commands"][0]["title"] = json!("DeepSeek Chat");
+        install(root.path(), "other", other);
+        let providers = || {
+            let mut catalog = discover(root.path());
+            assert!(catalog.errors.is_empty());
+            for plugin in &mut catalog.plugins {
+                plugin.enabled = true;
+            }
+            vec![
+                Box::new(PluginSearch(Rc::new(RefCell::new(catalog)))) as Box<dyn SearchProvider>,
+                Box::new(crate::calendar::CalendarCommand),
+            ]
+        };
+        let database = root.path().join("usage.sqlite3");
+        let store = UsageStore::open(&database).unwrap();
+        let results = search_with_usage(&providers(), "", Some(&store));
+        let chat = results
+            .iter()
+            .find(|result| {
+                result.command_usage_id().as_deref() == Some("plugin:turan.deepseek:chat")
+            })
+            .unwrap();
+        let calendar = results
+            .iter()
+            .find(|result| result.title == "Calendar")
+            .unwrap();
+        let now = now_ms();
+        for _ in 0..5 {
+            store
+                .record_launch(&chat.command_usage_id().unwrap(), now - 1000)
+                .unwrap();
+        }
+        store
+            .record_launch(&calendar.command_usage_id().unwrap(), now)
+            .unwrap();
+        drop(store);
+        let reopened = UsageStore::open(&database).unwrap();
+        let ranked = search_with_usage(&providers(), "", Some(&reopened));
+        assert_eq!(
+            ranked[0].command_usage_id().as_deref(),
+            Some("plugin:turan.deepseek:chat")
+        );
+        for result in ranked.iter().filter(|result| {
+            result.kind == "Plugin"
+                && result.command_usage_id().as_deref() != Some("plugin:turan.deepseek:chat")
+        }) {
+            assert_eq!(result.usage.score_at(now), 0.);
+        }
+        assert_eq!(
+            search_with_usage(&providers(), "deepseek translate", Some(&reopened))[0].title,
+            "DeepSeek Translate"
+        );
+        deepseek["version"] = json!("2.0.0");
+        deepseek["commands"][0]["title"] = json!("Ask DeepSeek");
+        deepseek["commands"][0]["keyword"] = json!("ask-ai");
+        fs::write(
+            directory.join("turan-plugin.json"),
+            serde_json::to_vec(&deepseek).unwrap(),
+        )
+        .unwrap();
+        let renamed = search_with_usage(&providers(), "", Some(&reopened));
+        assert_eq!(renamed[0].title, "Ask DeepSeek");
+        assert_eq!(renamed[0].command_usage_id(), chat.command_usage_id());
+        assert!(!directory.join("executed").exists());
+    }
+    #[test]
+    fn keyword_and_dynamic_plugin_results_share_command_usage_identity() {
+        let (_root, mut query) = fixture("touch executed", json!({}));
+        query.plugin.enabled = true;
+        let provider = PluginSearch(Rc::new(RefCell::new(Catalog {
+            plugins: vec![query.plugin.clone()],
+            errors: Vec::new(),
+        })));
+        let mut commands = Vec::new();
+        provider.search("", &mut commands);
+        assert!(matches!(
+            commands[0].action,
+            ResultAction::CompletePluginCommand(_)
+        ));
+        let key = commands[0].command_usage_id().unwrap();
+        for text in ["private translation input", "different input"] {
+            query.query = text.into();
+            let items=serde_json::from_value(json!([
+                {"id":"copy","title":text,"action":{"type":"copy","text":text}},
+                {"id":"open","title":"Open conversation","action":{"type":"view","view_id":"conversation/123"}}
+            ])).unwrap();
+            for result in query.results(items).unwrap() {
+                assert_eq!(result.command_usage_id().as_ref(), Some(&key));
+            }
+            assert!(!key.contains(text));
+        }
+        assert!(
+            notice("Plugin request failed")
+                .with_usage_id(key)
+                .command_usage_id()
+                .is_none()
+        );
+        assert!(!query.plugin.directory.join("executed").exists());
     }
 }

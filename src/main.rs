@@ -22,6 +22,7 @@ mod notes;
 mod performance;
 mod performance_apps;
 mod plugin_form;
+mod plugin_install;
 mod plugin_screen;
 mod plugin_secrets;
 mod plugin_settings;

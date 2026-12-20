@@ -34,6 +34,7 @@ impl SearchProvider for PerformanceCommand {
                 symbol: Symbol::Performance,
                 kind: "Command",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::OpenPerformance,
             });

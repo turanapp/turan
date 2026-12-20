@@ -124,6 +124,7 @@ impl SearchProvider for Weather {
                 symbol: Symbol::PartlyCloudy,
                 kind: "Command",
                 score: score.max(1),
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::OpenWeather,
             });
@@ -186,6 +187,7 @@ impl Weather {
             },
             kind: "Weather",
             score: u32::MAX,
+            usage_id: None,
             usage: Default::default(),
             action,
         }
@@ -217,6 +219,7 @@ impl Place {
             symbol: Symbol::Location,
             kind: "City",
             score: 0,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::WeatherCity(self.clone()),
         }

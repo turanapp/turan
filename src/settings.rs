@@ -114,6 +114,7 @@ impl SearchProvider for SettingsSearch {
                     },
                     kind: "Settings",
                     score,
+                    usage_id: None,
                     usage: Default::default(),
                     action: ResultAction::OpenSettings(tab),
                 });
@@ -191,7 +192,7 @@ impl Settings {
             focus,
             currency,
             shortcuts,
-            plugins: cx.new(crate::plugin_settings::PluginSettings::new),
+            plugins: cx.new(|cx| crate::plugin_settings::PluginSettings::new(window, cx)),
             tab: Tab::General,
             links: LibrarySettings::new(Kind::Link, window, cx),
             snippets: LibrarySettings::new(Kind::Snippet, window, cx),

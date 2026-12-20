@@ -15,6 +15,8 @@ pub struct SearchResult {
     pub symbol: crate::command_icons::Symbol,
     pub kind: &'static str,
     pub score: u32,
+    /// Stable provider identity; never derive plugin history from display text or query input.
+    pub usage_id: Option<String>,
     pub usage: Usage,
     pub action: ResultAction,
 }
@@ -100,9 +102,17 @@ pub fn search_with_usage(
 }
 
 impl SearchResult {
+    pub fn with_usage_id(mut self, id: String) -> Self {
+        self.usage_id = Some(id);
+        self
+    }
     pub fn command_usage_id(&self) -> Option<String> {
-        (self.kind == "Command" && !matches!(self.action, ResultAction::Info))
-            .then(|| format!("command:{}", self.title))
+        if matches!(self.action, ResultAction::Info) {
+            return None;
+        }
+        self.usage_id
+            .clone()
+            .or_else(|| (self.kind == "Command").then(|| format!("command:{}", self.title)))
     }
 }
 

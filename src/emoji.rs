@@ -26,6 +26,7 @@ impl SearchProvider for EmojiCommand {
                 symbol: Symbol::Emoji,
                 kind: "Command",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::OpenEmoji,
             });
@@ -160,6 +161,7 @@ pub fn results(query: &str, usage: Option<&EmojiUsage>) -> Vec<SearchResult> {
             symbol: Symbol::Emoji,
             kind: "Emoji",
             score,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::Copy(emoji.glyph.into()),
         });

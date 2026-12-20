@@ -26,6 +26,7 @@ impl SearchProvider for ForceQuitCommand {
             symbol: Symbol::Stop,
             kind: "Command",
             score: score + 1,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::OpenForceQuit,
         });
@@ -94,6 +95,7 @@ pub fn running_results(query: &str, applications: &Applications) -> Vec<SearchRe
                 symbol: Symbol::App,
                 kind: "Running App",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::ForceQuit(RunningApp { app, name, pid }),
             })
