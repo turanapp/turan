@@ -189,6 +189,7 @@ impl SearchProvider for Applications {
                 symbol: Symbol::App,
                 kind: "Application",
                 score,
+                usage_id: None,
                 usage: usage_snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.get(app.id.as_ref()))

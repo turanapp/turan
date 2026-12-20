@@ -201,6 +201,7 @@ fn result(title: String, subtitle: String, score: u32, action: ResultAction) -> 
             "Command"
         },
         score,
+        usage_id: None,
         usage: Default::default(),
         action,
     }

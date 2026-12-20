@@ -1,21 +1,21 @@
 use crate::appearance::Palette;
-use gpui::{Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*, px, rgb};
-use gpui_component::{
-    Sizable,
-    input::{Input, InputEvent, InputState},
+use gpui::{
+    Context, FocusHandle, IntoElement, Render, Subscription, Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
-    shortcuts::{LAUNCHER, Shortcuts},
+    shortcuts::{LAUNCHER, Shortcuts, recorded_shortcut},
     window_management::WindowManagement,
 };
 
 pub struct ShortcutSettings {
     commands: Vec<(String, String)>,
     selected: usize,
-    input: Entity<InputState>,
+    focus: FocusHandle,
+    value: String,
+    recording: bool,
     message: Option<(String, bool)>,
-    _input_events: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ShortcutSettings {
@@ -23,36 +23,67 @@ impl ShortcutSettings {
         let mut commands = vec![(LAUNCHER.into(), "Show Turan".into())];
         commands.extend(WindowManagement::capture(None).shortcut_commands());
         let current = cx.global::<Shortcuts>().text(LAUNCHER).unwrap_or_default();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        let input_events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { secondary: false }) {
-                this.save(input.read(cx).value().as_str(), window, cx);
+        let focus = cx.focus_handle();
+        let focused = cx.on_focus(&focus, window, |this, window, cx| {
+            if !this.recording {
+                this.record(window, cx);
             }
         });
+        let blur = cx.on_blur(&focus, window, |this, _, cx| {
+            this.recording = false;
+            cx.global_mut::<Shortcuts>().resume();
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording {
+                this.recording = false;
+                cx.global_mut::<Shortcuts>().resume();
+                window.blur();
+                cx.notify();
+            }
+        });
+        let release = cx.on_release(|_, cx| cx.global_mut::<Shortcuts>().resume());
         Self {
             commands,
             selected: 0,
-            input,
+            focus,
+            value: current,
+            recording: false,
             message: None,
-            _input_events: input_events,
+            _subscriptions: vec![focused, blur, activation, release],
         }
     }
 
+    fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match cx.global_mut::<Shortcuts>().suspend() {
+            Ok(()) => {
+                self.recording = true;
+                self.message = None;
+                self.focus.focus(window);
+            }
+            Err(error) => self.message = Some((error, false)),
+        }
+        cx.notify();
+    }
+
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        cx.global_mut::<Shortcuts>().resume();
+        self.recording = false;
+        window.blur();
         self.selected = index;
         self.message = None;
         let text = cx
             .global::<Shortcuts>()
             .text(&self.commands[index].0)
             .unwrap_or_default();
-        self.input.update(cx, |input, cx| {
-            input.set_value(text, window, cx);
-            input.focus(window, cx);
-        });
+        self.value = text;
         cx.notify();
     }
 
     fn save(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = false;
+        window.blur();
+        cx.global_mut::<Shortcuts>().resume();
         let id = &self.commands[self.selected].0;
         let outcome = cx.global_mut::<Shortcuts>().save(id, value);
         self.message = Some(match outcome {
@@ -63,9 +94,7 @@ impl ShortcutSettings {
                 } else {
                     "Shortcut removed"
                 };
-                self.input.update(cx, |input, cx| {
-                    input.set_value(text.unwrap_or_default(), window, cx);
-                });
+                self.value = text.unwrap_or_default();
                 (message.into(), true)
             }
             Err(message) => (message, false),
@@ -89,7 +118,7 @@ impl Render for ShortcutSettings {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(palette.muted))
-                    .child("Select a command and enter a shortcut, such as Control+Option+Left."),
+                    .child("Click the shortcut field and press a key combination. Escape cancels recording."),
             )
             .child(
                 div()
@@ -161,12 +190,48 @@ impl Render for ShortcutSettings {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.input).small().text_size(px(12.))),
+                            .id("shortcut-recorder")
+                            .track_focus(&self.focus)
+                            .px(px(10.)).py(px(6.))
+                            .border_1().rounded(px(6.))
+                            .border_color(if self.recording { rgb(palette.text).into() } else { palette.divider() })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.record(window, cx)))
+                            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                if !this.recording { return; }
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                if event.is_held { return; }
+                                if event.keystroke.key == "escape" {
+                                    this.value = cx.global::<Shortcuts>().text(&this.commands[this.selected].0).unwrap_or_default();
+                                    this.message = None;
+                                    this.recording = false;
+                                    cx.global_mut::<Shortcuts>().resume();
+                                    window.blur();
+                                } else {
+                                    match recorded_shortcut(&event.keystroke) {
+                                        Ok(value) => {
+                                            this.value = value;
+                                            this.message = Some(("Shortcut captured. Click Save to apply.".into(), true));
+                                        }
+                                        Err(error) => this.message = Some((error, false)),
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(if self.recording {
+                                "Press shortcut…".to_owned()
+                            } else if self.value.is_empty() {
+                                "Click to record shortcut".to_owned()
+                            } else {
+                                self.value.clone()
+                            })
+                            .when(self.recording && !self.value.is_empty(), |field| field.child(format!(" · {}", self.value))),
                     )
                     .child(
                         button(palette, "save-shortcut", "Save").on_click(cx.listener(
                             |this, _, window, cx| {
-                                let value = this.input.read(cx).value();
+                                let value = this.value.clone();
                                 this.save(value.as_str(), window, cx);
                             },
                         )),

@@ -229,6 +229,7 @@ fn result(title: String, subtitle: String, score: u32, action: ResultAction) -> 
         symbol: Symbol::Timer,
         kind: "Command",
         score,
+        usage_id: None,
         usage: Default::default(),
         action,
     }

@@ -11,6 +11,9 @@ pub enum Symbol {
     Timer,
     Calendar,
     ChevronDown,
+    ArrowLeft,
+    Copy,
+    Plus,
     Agenda,
     Clipboard,
     Snippet,
@@ -62,6 +65,10 @@ macro_rules! artwork {
 }
 
 artwork! {
+    ArrowLeft => r#"<path d="m12 5-7 7 7 7M5 12h15"/>"#,
+    Copy => r#"<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>"#,
+    Plus => r#"<path d="M12 5v14M5 12h14"/>"#,
+
     App => r#"<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>"#,
     Emoji => r#"<circle cx="12" cy="12" r="9"/><path d="M8 14a4.5 4.5 0 0 0 8 0m-8-5h.1m7.9 0h.1"/>"#,
     Performance => r#"<path d="M3 12h4l3-7 4 14 3-7h4"/>"#,

@@ -208,6 +208,7 @@ impl SearchProvider for CurrencySearch {
             symbol: Symbol::Currency,
             kind: "Currency",
             score: u32::MAX,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::Info,
         };
@@ -240,6 +241,7 @@ impl SearchProvider for CurrencySearch {
             symbol: Symbol::Currency,
             kind: "Currency",
             score: u32::MAX,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::Copy(title),
         });

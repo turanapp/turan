@@ -67,6 +67,7 @@ fn options(codes: &[String]) -> CurrencyOptions {
 pub(crate) enum Tab {
     General,
     Shortcuts,
+    Plugins,
     Library(Kind),
 }
 
@@ -75,6 +76,7 @@ impl Tab {
         match self {
             Self::General => Symbol::Settings,
             Self::Shortcuts => Symbol::Keyboard,
+            Self::Plugins => Symbol::Terminal,
             Self::Library(Kind::Link) => Symbol::Link,
             Self::Library(Kind::Snippet) => Symbol::Snippet,
             Self::Library(Kind::Command) => Symbol::Terminal,
@@ -97,6 +99,7 @@ impl SearchProvider for SettingsSearch {
             ("Commands", "custom commands", Tab::Library(Kind::Command)),
             ("Currency Settings", "default currency", Tab::General),
             ("Shortcuts", "keyboard shortcuts", Tab::Shortcuts),
+            ("Plugins", "extensions", Tab::Plugins),
         ] {
             let score = title_score(&label.to_lowercase(), &query).max(title_score(alias, &query));
             if let Some(score) = score {
@@ -111,6 +114,7 @@ impl SearchProvider for SettingsSearch {
                     },
                     kind: "Settings",
                     score,
+                    usage_id: None,
                     usage: Default::default(),
                     action: ResultAction::OpenSettings(tab),
                 });
@@ -123,6 +127,7 @@ pub struct Settings {
     focus: gpui::FocusHandle,
     currency: Entity<Currency>,
     shortcuts: Entity<ShortcutSettings>,
+    plugins: Entity<crate::plugin_settings::PluginSettings>,
     tab: Tab,
     links: LibrarySettings,
     snippets: LibrarySettings,
@@ -187,6 +192,7 @@ impl Settings {
             focus,
             currency,
             shortcuts,
+            plugins: cx.new(|cx| crate::plugin_settings::PluginSettings::new(window, cx)),
             tab: Tab::General,
             links: LibrarySettings::new(Kind::Link, window, cx),
             snippets: LibrarySettings::new(Kind::Snippet, window, cx),
@@ -328,6 +334,7 @@ impl Render for Settings {
                         [
                             ("General", Tab::General),
                             ("Shortcuts", Tab::Shortcuts),
+                            ("Plugins", Tab::Plugins),
                             (Kind::Link.title(), Tab::Library(Kind::Link)),
                             (Kind::Snippet.title(), Tab::Library(Kind::Snippet)),
                             (Kind::Command.title(), Tab::Library(Kind::Command)),
@@ -375,6 +382,7 @@ impl Render for Settings {
                     .child(match self.tab {
                         Tab::General => self.general(cx).into_any_element(),
                         Tab::Shortcuts => self.shortcuts.clone().into_any_element(),
+                        Tab::Plugins => self.plugins.clone().into_any_element(),
                         Tab::Library(Kind::Link) => self.links.render(cx).into_any_element(),
                         Tab::Library(Kind::Snippet) => self.snippets.render(cx).into_any_element(),
                         Tab::Library(Kind::Command) => self.commands.render(cx).into_any_element(),

@@ -16,6 +16,7 @@ impl SearchProvider for Calculator {
             symbol: Symbol::Calculator,
             kind: "Calculator",
             score: u32::MAX,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::Copy(value),
         });
