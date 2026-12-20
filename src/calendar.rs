@@ -52,6 +52,7 @@ impl SearchProvider for CalendarCommand {
                 },
                 kind: "Command",
                 score: if query == "calendar" { 401 } else { score + 1 },
+                usage_id: None,
                 usage: Default::default(),
                 action,
             });
@@ -216,6 +217,7 @@ impl CalendarEvent {
             symbol: Symbol::Agenda,
             kind: "Event",
             score: 0,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::CalendarEvent(self.details.clone()),
         }

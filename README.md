@@ -10,4 +10,6 @@ Clipboard history and notes stay on your Mac. Weather and exchange rates use onl
 
 [Download Turan for Apple Silicon](https://github.com/turanapp/turan/releases/latest). Open the DMG and drag Turan into Applications. You can change the keyboard shortcut and appearance in Settings.
 
+Extend Turan through **Settings → Plugins**: discover official plugins, install a compatible public GitHub Release, or add a local script plugin. Updates are checked in the background and installed only after review. See the [plugin developer guide](docs/plugins.md) and the [Hello Turan Python example](examples/plugins/hello-turan).
+
 Turan is open source under the [MIT License](LICENSE).

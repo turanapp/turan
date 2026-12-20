@@ -292,6 +292,7 @@ impl WindowManagement {
             },
             kind: "Command",
             score,
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::Run(Arc::new(move || manager.run(command))),
         });
@@ -398,6 +399,7 @@ impl SearchProvider for WindowManagement {
                 symbol: Symbol::Center,
                 kind: "Command",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::CenterTuran,
             });

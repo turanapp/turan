@@ -22,6 +22,7 @@ impl SearchProvider for FileSearch {
                 symbol: Symbol::FileSearch,
                 kind: "Command",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::OpenFileSearch,
             });
@@ -92,6 +93,7 @@ pub fn find(query: &str) -> io::Result<Vec<SearchResult>> {
                 },
                 kind: "File",
                 score,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::File(path),
             })

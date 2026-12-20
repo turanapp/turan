@@ -404,6 +404,7 @@ impl Entry {
                 Kind::Command => "Command",
             },
             score,
+            usage_id: None,
             usage: Default::default(),
             action,
         }

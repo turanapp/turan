@@ -164,6 +164,13 @@ struct NoteEditor {
 
 pub struct Launcher {
     providers: Vec<Box<dyn SearchProvider>>,
+    plugins: crate::plugins::PluginSearch,
+    plugin_view: Option<Entity<crate::plugin_screen::PluginScreen>>,
+    plugin_back: Option<SharedString>,
+    plugin_view_events: Option<Subscription>,
+    plugin_task: Option<Task<()>>,
+    plugin_cancel: Option<crate::plugins::Cancellation>,
+    _plugin_updates: Subscription,
     library_keyword: Option<(LibraryKind, String)>,
     notes_view: Option<NotesView>,
     command_path_task: Option<Task<()>>,
@@ -233,38 +240,40 @@ impl Launcher {
             }
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
-        let input_subscription = cx.subscribe_in(
-            &input,
-            window,
-            |this, input, event, window, cx| match event {
-                InputEvent::Change => {
-                    let query = input.read(cx).value();
-                    if this.enter_library_keyword(query.as_str(), window, cx) {
-                        return;
-                    }
-                    this.change_weather_query(query.as_str(), window, cx);
-                    this.reset_results(query.as_str(), cx);
+        let input_subscription =
+            cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+                if this.plugin_view.is_some() {
+                    return;
                 }
-                InputEvent::PressEnter { secondary: false } => this.press_enter(window, cx),
-                InputEvent::PressEnter { secondary: true } if this.file_back.is_some() => {
-                    if let Some(SearchResult {
-                        action: ResultAction::File(path),
-                        ..
-                    }) = this.results.get(this.selected)
-                    {
-                        let path = path.clone();
-                        this.run_action(
-                            "file".into(),
-                            false,
-                            Arc::new(move || crate::applications::open_target(&path, true)),
-                            window,
-                            cx,
-                        );
+                match event {
+                    InputEvent::Change => {
+                        let query = input.read(cx).value();
+                        if this.enter_library_keyword(query.as_str(), window, cx) {
+                            return;
+                        }
+                        this.change_weather_query(query.as_str(), window, cx);
+                        this.reset_results(query.as_str(), cx);
                     }
+                    InputEvent::PressEnter { secondary: false } => this.press_enter(window, cx),
+                    InputEvent::PressEnter { secondary: true } if this.file_back.is_some() => {
+                        if let Some(SearchResult {
+                            action: ResultAction::File(path),
+                            ..
+                        }) = this.results.get(this.selected)
+                        {
+                            let path = path.clone();
+                            this.run_action(
+                                "file".into(),
+                                false,
+                                Arc::new(move || crate::applications::open_target(&path, true)),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-        );
+            });
         input.update(cx, |input, cx| input.focus(window, cx));
 
         let history = ClipboardHistory::entity(cx);
@@ -353,7 +362,22 @@ impl Launcher {
                 this.reset_results(query.as_str(), cx);
             }
         });
+        let plugin_service = crate::plugins::Plugins::entity(cx);
+        let plugins = plugin_service.read(cx).provider();
+        let plugin_updates = cx.observe_in(&plugin_service, window, |this, _, window, cx| {
+            if this.plugin_view.take().is_some() {
+                this.plugin_view_events.take();
+                if let Some(query) = this.plugin_back.take() {
+                    this.set_query(query, SEARCH_PLACEHOLDER, window, cx);
+                }
+            }
+            if this.main_search_active() {
+                let query = this.input.read(cx).value();
+                this.reset_results(query.as_str(), cx);
+            }
+        });
         let providers: Vec<Box<dyn SearchProvider>> = vec![
+            Box::new(plugins.clone()),
             Box::new(library.read(cx).provider()),
             Box::new(crate::settings::SettingsSearch),
             Box::new(SystemActions),
@@ -389,9 +413,7 @@ impl Launcher {
                     && this.force_quit_back.is_none()
                 {
                     let query = this.input.read(cx).value();
-                    this.results = this
-                        .applications
-                        .search_commands(&this.providers, query.as_str());
+                    this.reset_results(query.as_str(), cx);
                     cx.notify();
                 }
             });
@@ -400,6 +422,13 @@ impl Launcher {
         let results = applications.search_commands(&providers, "");
         Self {
             providers,
+            plugins,
+            plugin_view: None,
+            plugin_back: None,
+            plugin_view_events: None,
+            plugin_task: None,
+            plugin_cancel: None,
+            _plugin_updates: plugin_updates,
             library_keyword: None,
             notes_view: None,
             command_path_task: None,
@@ -1049,7 +1078,50 @@ impl Launcher {
         .detach();
     }
 
+    fn main_search_active(&self) -> bool {
+        self.plugin_view.is_none()
+            && self.library_keyword.is_none()
+            && self.notes_view.is_none()
+            && self.shutdown_back.is_none()
+            && self.emoji_back.is_none()
+            && self.file_back.is_none()
+            && self.previous_query.is_none()
+            && self.force_quit_back.is_none()
+            && self.calendar_view.is_none()
+            && self.weather_view.is_none()
+            && self.month_view.is_none()
+            && self.performance_view.is_none()
+    }
+
+    fn search_plugin(&mut self, query: crate::plugins::PluginQuery, cx: &mut Context<Self>) {
+        let cancellation = crate::plugins::Cancellation::default();
+        let token = cancellation.token();
+        self.plugin_cancel = Some(cancellation);
+        self.plugin_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { query.execute(&token) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.results = match result {
+                    Ok(items) if items.is_empty() => {
+                        vec![crate::plugins::notice("No plugin results")]
+                    }
+                    Ok(items) => items,
+                    Err(error) => vec![crate::plugins::notice(error)],
+                };
+                this.selected = 0;
+                cx.notify();
+            });
+        }));
+    }
+
     fn reset_results(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.plugin_cancel.take();
+        self.plugin_task.take();
         self.command_path_task.take();
         self.results = if let Some((_, keyword)) = &self.library_keyword {
             let entry = Library::entity(cx).read(cx).entry_for_keyword(keyword);
@@ -1111,6 +1183,9 @@ impl Launcher {
                 }
                 WeatherMode::CitySearch => Vec::new(),
             }
+        } else if let Some(request) = self.plugins.query(query) {
+            self.search_plugin(request, cx);
+            vec![crate::plugins::notice("Searching plugin…")]
         } else {
             self.applications.search_commands(&self.providers, query)
         };
@@ -1142,6 +1217,12 @@ impl Launcher {
     }
 
     fn back_or_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugin_view.take().is_some() {
+            self.plugin_view_events.take();
+            let query = self.plugin_back.take().unwrap_or_default();
+            self.set_query(query, SEARCH_PLACEHOLDER, window, cx);
+            return;
+        }
         if let Some(editor) = self.notes_view.as_mut().and_then(|view| view.editor.take()) {
             self.set_query(editor.back_query, "Search notes…", window, cx);
             return;
@@ -1278,6 +1359,29 @@ impl Launcher {
         };
         self.applications.record_command(result);
         let activate = match &result.action {
+            ResultAction::CompletePluginCommand(keyword) => {
+                self.set_query(format!("{keyword} ").into(), SEARCH_PLACEHOLDER, window, cx);
+                return;
+            }
+            ResultAction::OpenPluginView(query) => {
+                let query = query.clone();
+                self.plugin_cancel.take();
+                self.plugin_task.take();
+                self.plugin_back = Some(self.input.read(cx).value());
+                let view = cx.new(|cx| {
+                    crate::plugin_screen::PluginScreen::new(query, self.input.clone(), window, cx)
+                });
+                self.plugin_view_events = Some(cx.subscribe_in(
+                    &view,
+                    window,
+                    |this, _, _: &crate::plugin_screen::Back, window, cx| {
+                        this.back_or_close(window, cx)
+                    },
+                ));
+                self.plugin_view = Some(view);
+                cx.notify();
+                return;
+            }
             ResultAction::CompleteCommandPath(path) => {
                 self.set_query(path.clone().into(), "Enter an optional path…", window, cx);
                 return;
@@ -1450,7 +1554,7 @@ impl Launcher {
         };
         self.run_action(
             result.title.clone(),
-            result.kind == "Command",
+            matches!(result.kind, "Command" | "Plugin"),
             activate,
             window,
             cx,
@@ -2432,6 +2536,9 @@ impl Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
+        if let Some(view) = &self.plugin_view {
+            return view.clone().into_any_element();
+        }
         if let Some(editor) = self
             .notes_view
             .as_ref()

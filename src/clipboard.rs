@@ -208,6 +208,7 @@ impl SearchProvider for ClipboardCommand {
             symbol: Symbol::Clipboard,
             kind: "Command",
             score: score.max(1),
+            usage_id: None,
             usage: Default::default(),
             action: ResultAction::OpenClipboard,
         });
@@ -248,6 +249,7 @@ impl ClipboardSearch {
                     symbol: Symbol::Clipboard,
                     kind,
                     score: 0,
+                    usage_id: None,
                     usage: Default::default(),
                     action,
                 })

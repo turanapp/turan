@@ -94,6 +94,7 @@ impl PathCompletion {
                 },
                 kind: if is_file { "File" } else { "Folder" },
                 score: 0,
+                usage_id: None,
                 usage: Default::default(),
                 action: ResultAction::CompleteCommandPath(completion),
             })
