@@ -37,6 +37,8 @@ pub enum ResultAction {
     OpenSettings(crate::settings::Tab),
     OpenLibraryEntry(String),
     CompleteCommandPath(String),
+    CompletePluginCommand(String),
+    OpenPluginView(crate::plugins::PluginQuery),
     OpenFileSearch,
     File(std::path::PathBuf),
     OpenCalendar,

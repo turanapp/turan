@@ -6460,6 +6460,7 @@ dependencies = [
  "objc2-foundation",
  "raw-window-handle",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "shlex 2.0.1",

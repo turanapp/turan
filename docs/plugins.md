@@ -1,0 +1,397 @@
+# Script plugins for Turan
+
+Turan loads local plugins without recompiling the application. A plugin is a
+folder with a manifest and an executable or script. API version 1 provides keyword
+commands, dynamic search results, native list/detail/form/chat screens, per-plugin
+settings, and copy, URL, script, and navigation actions. It does not provide
+arbitrary widgets, HTML/webviews, background services, or a marketplace.
+
+## Try the examples
+
+The Hello Turan example below uses Python to demonstrate the JSON protocol.
+
+1. Install Python 3 and make `python3` available on `PATH`. Turan does not bundle a
+   scripting runtime. The example has no third-party dependencies.
+2. Open **Settings → Plugins → Open Plugins Folder**. This opens
+   `~/Library/Application Support/Turan/plugins/`.
+3. Copy the entire [`hello-turan`](../examples/plugins/hello-turan) folder into
+   that directory. Keep the manifest and script together, one directory deep:
+
+   ```text
+   plugins/
+     hello-turan/
+       turan-plugin.json
+       plugin.py
+   ```
+
+4. Click **Reload Plugins**, then enable **Hello Turan**. New plugins are disabled
+   by default; discovery and reload never execute their scripts.
+5. Open the launcher and type `hello Ada`. Select a result to copy the greeting,
+   open documentation, or save `last-greeting.txt` inside the plugin's folder.
+
+Enablement persists across restarts. Disable a plugin in Settings to stop future
+queries. To uninstall, disable it, remove its folder, and reload. Reload after
+adding or updating a manifest. Scripts are read on each invocation, so script
+changes take effect on the next request. Moving a plugin to a different canonical
+path requires enabling it again. The same id at the same path keeps its enabled
+state, including after a local update or reinstall.
+
+## Manifest
+
+Create `turan-plugin.json` in your plugin folder:
+
+```json
+{
+  "api_version": 1,
+  "id": "hello-turan",
+  "name": "Hello Turan",
+  "version": "1.0.0",
+  "description": "Greets a person from the launcher.",
+  "entrypoint": ["python3", "plugin.py"],
+  "timeout_ms": 2000,
+  "commands": [
+    {
+      "id": "greet",
+      "title": "Hello Turan",
+      "keyword": "hello",
+      "description": "Type hello followed by a name."
+    }
+  ]
+}
+```
+
+| Field | Contract |
+| --- | --- |
+| `api_version` | Required integer `1`. Other API versions are rejected. |
+| `id` | Stable plugin id, unique across installed plugins. |
+| `name`, `version` | Required nonblank strings, at most 100 UTF-8 bytes each. Use a release version such as `1.0.0`; it is displayed, not compared or automatically updated. |
+| `description` | Optional string, at most 1000 bytes. |
+| `entrypoint` | Array of 1–32 strings: executable followed by literal arguments. Each string is nonempty, at most 4096 bytes, with no NUL. |
+| `timeout_ms` | Optional integer, defaults to `2000`. Allowed range: `100`–`120000`. Applies separately to queries and actions. |
+| `commands` | Array of 1–16 command definitions. |
+| command `id` | Stable id, unique within this plugin. Sent to the script. |
+| command `title` | Required nonblank string, at most 200 bytes. Shown in launcher search. |
+| command `keyword` | Unique across installed plugins. Starts an explicit plugin query. |
+| command `description` | Optional string, at most 1000 bytes. |
+| command `view_id` | Optional nonblank string up to 200 bytes. Selecting the command opens this plugin screen. Omit for keyword completion. |
+| `preferences` | Optional array of field definitions; see below. |
+
+Plugin ids, command ids, and keywords use 1–100 lowercase ASCII letters, digits,
+periods, underscores, or hyphens. Unknown manifest fields are rejected to catch
+misspellings. Manifests are limited to 64 KiB. Turan considers up to 128 immediate
+plugin subfolders in sorted path order. Malformed folders are reported in Settings
+without preventing other plugins from loading. Duplicate ids or keywords reject
+the later plugin, even if an earlier plugin is disabled.
+
+An absolute executable path is supported, as is `./my-plugin` relative to the
+plugin folder. A bare name such as `python3` or `node` is looked up on `PATH`.
+The search path includes `/opt/homebrew/bin`, `/usr/local/bin`, the application's
+absolute inherited PATH entries, and standard macOS executable directories.
+Interactive shell configuration is not loaded. Use an absolute interpreter path
+for a virtual environment or a version manager installed elsewhere.
+
+Arguments are passed directly, without a shell. `~`, `$VARIABLE`, pipes, redirects,
+and glob characters are not expanded by Turan. Relative script arguments and file
+access resolve against the plugin folder, which is the process working directory.
+The process otherwise inherits Turan's environment. Do not place secrets in the
+manifest or assume inherited environment variables are absent.
+
+## Command routing and lifecycle
+
+Enabled command titles and keywords appear in normal launcher search. Selecting
+one fills its keyword, or opens its `view_id` screen when declared in the command
+manifest. Typing a complete keyword starts a query, including when
+there is no argument. The first whitespace-separated word is matched without
+case sensitivity; the remainder, with outer whitespace removed, is `query`.
+For `hello Ada Lovelace`, command `greet` receives `Ada Lovelace`.
+
+Plugins run only for their explicit keyword, not for every launcher keystroke.
+Existing library keyword handling and dedicated views take precedence. Choose a
+distinctive keyword that avoids built-in commands and your saved library aliases.
+
+Each request starts a **new process**. Turan writes one UTF-8 JSON object followed
+by a newline to stdin, closes stdin, reads stdout and stderr, and waits for the
+process to exit. There is no persistent session or in-memory state between
+requests. Keep query handlers free of side effects: they can run while typing.
+
+Queries are debounced by 120 ms and run off the UI thread. Changing the query,
+leaving the search, reloading/disabling plugins, or closing the launcher cancels
+obsolete query work. A cancelled request cannot replace the current results.
+Turan terminates the process group on completion, timeout, or cancellation,
+including descendants that remain in that group. Plugins must complete their work
+before exiting; detached/background jobs are unsupported. These are lifecycle
+controls, not a sandbox.
+
+## Query request
+
+```json
+{"api_version":1,"type":"query","command":"greet","query":"Ada","preferences":{}}
+```
+
+`query` is limited to 16 KiB. Read JSON from stdin; never interpolate the query
+into shell code. Use argument arrays when calling other executables.
+
+A successful query exits with status 0 and writes one JSON object to stdout:
+
+```json
+{
+  "items": [
+    {
+      "id": "copy-greeting",
+      "title": "Hello, Ada!",
+      "subtitle": "Copy this greeting",
+      "action": {"type": "copy", "text": "Hello, Ada!"}
+    }
+  ]
+}
+```
+
+The only response field is `items`. Return `{"items":[]}` for no matches. Item
+order is preserved. At most 50 items may be returned; item ids must be unique
+within a response. Each item requires an `id` (1–200 bytes), a `title` (1–500
+bytes), and an `action`. Both id and title must contain non-whitespace text.
+`subtitle` is optional and limited to 2000 bytes. Turan adds the plugin name to the
+subtitle. Unknown response, item, or action fields invalidate the response.
+
+### Supported actions
+
+| Action | Example | Behavior on selection |
+| --- | --- | --- |
+| Copy | `{"type":"copy","text":"Hello, Ada!"}` | Copies text through Turan's clipboard action. |
+| Open URL | `{"type":"open_url","url":"https://example.com/"}` | Opens an absolute HTTP or HTTPS URL with a host in the default handler. Other schemes are rejected. |
+| Open view | `{"type":"view","view_id":"details"}` | Opens a native plugin screen. |
+| Run script action | `{"type":"run","action_id":"save-greeting"}` | Starts the same entrypoint with an action request. |
+
+A `run` action id is a nonblank string of at most 200 bytes, with no NUL. It is
+opaque to Turan. It does not select an executable, and no response field supplies
+shell code for Turan to evaluate.
+
+## Action request
+
+Selecting a `run` item starts a fresh process with the original command and query:
+
+```json
+{"api_version":1,"type":"action","command":"greet","query":"Ada","action_id":"save-greeting"}
+```
+
+Dispatch on `type` and `action_id` in your script. Perform the requested work and
+exit with status 0 for success. Action stdout is ignored; it may be empty or
+contain JSON for your own debugging. There is no action-result UI in API v1.
+The launcher closes on success and shows an error on failure. An action already
+selected runs to completion or its timeout; query cancellation applies to search
+requests, not actions already started by the user.
+
+## Native plugin screens
+
+Add `"view_id": "root"` to a command definition to open an independent screen
+when its command item is selected. Query and list results can navigate using
+`{"type":"view","view_id":"details"}`. Turan sends:
+
+```json
+{"api_version":1,"type":"view","command":"greet","query":"Ada","view_id":"root","preferences":{"greeting":"Hello"}}
+```
+
+Return one of these objects directly (not inside `items`):
+
+```json
+{"type":"list","title":"My commands","items":[{"id":"details","title":"Greeting details","action":{"type":"view","view_id":"details"}}]}
+```
+
+```json
+{"type":"detail","title":"Greeting details","markdown":"# Hello, Ada!\n\nA **Markdown** detail screen."}
+```
+
+```json
+{"type":"form","title":"Compose a greeting","fields":[{"id":"name","label":"Name","type":"text","required":true,"default":"Ada"}],"action_id":"compose","submit_label":"Create greeting"}
+```
+
+Turan draws these views with native controls. List items have the same validation
+and actions as query results. Up/Down and Enter navigate and activate list items.
+Details render Markdown, up to 256 KiB. They can optionally include an `actions`
+array with the same item/action schema as lists; these appear below the detail.
+Enter activates the selected detail action, including copying a result. Titles must be nonblank and at most 200
+bytes. Forms use the same field schema as preferences below; at most 32 fields.
+
+Back and Escape return to the previous plugin page, preserving form drafts;
+returning from the first page restores the launcher query. Navigation is limited
+to 32 pages. Loading can be cancelled by going back. Disabling or reloading a
+plugin, or saving preferences, closes open plugin screens and cancels pending
+view requests. Copy and script actions inside a screen keep the screen open and
+show status instead of closing the launcher.
+
+Submitting a valid form sends a fresh process request:
+
+```json
+{"api_version":1,"type":"submit","command":"greet","query":"Ada","view_id":"compose","action_id":"compose","preferences":{"greeting":"Hello"},"values":{"name":"Grace"}}
+```
+
+Return a list, detail, form, or chat screen as the submission result. Turan pushes it
+onto the page stack so Back restores the submitted form. Invalid input is rejected
+locally before submission; validate it again in your script before side effects.
+Form submission can have side effects, so handle cancellation consistently with
+ordinary process termination. Already-completed effects are not rolled back.
+
+### Search screens
+
+Use `search` for a persistent launcher search bar with compact dropdown controls
+and results underneath. This reuses the launcher's input; it does not hide it
+behind a separate text form.
+
+```json
+{"type":"search","title":"Translate","query":"Hello","placeholder":"Type text to translate…","action_id":"translate","submit_label":"Translate","fields":[{"id":"target","label":"To","type":"select","default":"tr","choices":[{"label":"Turkish","value":"tr"}]}],"items":[],"markdown":""}
+```
+
+`fields` supports up to four select controls. The ordinary label/query/field
+limits apply. Enter with no current results, or the submit button, sends a
+`submit` request containing the current search `query` and `values` with
+`text` plus the selected control values. Return an updated `search` screen with
+`items`; optional `markdown` can show a long result (up to 256 KiB). Search
+responses replace the current search page, retaining its control selections.
+
+Typing or changing a control immediately invalidates old results and cancels
+pending work. It does not issue another script submission automatically. Enter
+on a current result runs its action, such as copying a translation. Escape first
+closes an open dropdown, then navigates back. Dropdown menus use an opaque
+surface even when the launcher background is glass.
+
+### Chat screens
+
+A chat screen combines message history and a compact single-line composer:
+
+```json
+{"type":"chat","title":"My Chat","messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi!"}],"draft":"","action_id":"send","actions":[{"id":"copy","title":"Copy reply","action":{"type":"copy","text":"Hi!"}}]}
+```
+
+Messages may have only `user` or `assistant` roles. Each needs nonblank `content`
+of at most 64 KiB. Up to 40 messages and 128 KiB of total content are accepted.
+`draft` is optional and limited to 16 KiB; it prefills the composer. The composer
+submits `{"message":"..."}` as request `values`, using the chat's `action_id` and
+the current `view_id`. Enter submits directly. Navigation actions appear as icons to the right of the
+composer, and each assistant reply has its own copy icon. The screen uses the
+same glass surfaces and compact typography as the launcher.
+
+Return the full updated chat screen after a submission. It replaces the plugin
+current chat page rather than adding a page per reply. An optional `view_id` in the chat response changes the route used for subsequent submissions (at most 200 characters). A parent list remains in the navigation stack and refreshes when returning from chat;
+failed submissions preserve the existing composer and conversation. The plugin
+owns history persistence; the host does not automatically store chat messages.
+Assistant Markdown is rendered without automatic images or raw HTML. Model text
+is not interpreted as plugin JSON, actions, or commands. API v1 displays complete
+replies after the process exits; incremental streaming is not supported.
+
+## Plugin preferences and form fields
+
+Manifest `preferences` and a form screen's `fields` share this schema:
+
+```json
+[
+  {"id":"greeting","label":"Greeting","type":"text","required":true,"default":"Hello"},
+  {"id":"count","label":"Count","type":"number","min":1,"max":3,"default":1},
+  {"id":"uppercase","label":"Uppercase","type":"boolean","default":false},
+  {"id":"style","label":"Style","type":"select","choices":[{"label":"Friendly","value":"friendly"},{"label":"Formal","value":"formal"}],"default":"friendly"}
+]
+```
+
+Field ids use the same rules as command ids and must be unique within their
+schema. Labels are required, at most 200 bytes. `type` is `text`, `textarea`, `number`, `boolean`, or `select`; manifest
+preferences additionally support `secret`. Textarea creates a multiline input,
+while select creates a searchable dropdown. `required` defaults to false; for text it rejects blank
+input. Text values are limited to 16 KiB. Numbers must be finite and within any
+specified inclusive `min`/`max` bounds. Boolean values are JSON booleans. Select
+values are strings matching one of 1–32 choices. Choice values must be unique;
+labels must be nonblank; both are limited to 200 bytes. Unknown schema fields
+are rejected. Supply defaults with the correct type and inside their bounds.
+
+Without `default`, text starts empty, boolean false, number at `min` or zero, and
+select at its first choice. A required text preference without a nonblank default
+must be saved before queries or views can run.
+
+In **Settings → Plugins → Configure**, Turan renders the fields and persists them
+when **Save Settings** is selected. Values are isolated by plugin id and canonical
+installation directory and included as `preferences` in every request. Form
+values are sent only as `values` on submit; they do not change preferences.
+Ordinary preferences are stored as SQLite data. For API keys, declare a secret
+field in the manifest instead:
+
+```json
+{"id":"api_key","label":"API key","type":"secret"}
+```
+
+Secret inputs are masked and support up to 4096 UTF-8 bytes, with no line breaks
+or NUL. Nonempty defaults are forbidden. Secrets are stored through macOS Keychain,
+isolated by plugin id, canonical directory, and field id. They are excluded from
+SQLite preferences, catalog snapshots, manifests, and process arguments. When
+an enabled plugin runs, its declared secrets are resolved in the background and
+included in its stdin request's `preferences`; enabled plugins must still be
+trusted with those values. Declared secret values are redacted from process error
+messages. Plugins remain responsible for avoiding credential leaks in their own
+files, results, and diagnostics.
+
+An empty secret input keeps the saved value. **Remove saved key**, followed by
+Save, deletes it; a new nonempty value replaces it. A secret field marked
+`required:true` must have a stored value before requests can run. An optional
+secret lets the plugin display setup screens and report a missing key only when
+it needs one. macOS can request permission for Keychain access. Dynamic view forms
+do not support `secret` fields; credentials belong in plugin preferences.
+Moving or uninstalling a plugin does not automatically delete Keychain entries;
+remove saved keys through Configure before uninstalling when desired.
+
+On reload, newly added fields receive defaults, removed fields are ignored, and
+invalid saved types or values cause the plugin's preferences to fall back to
+defaults with a diagnostic. Save the new settings to replace the old values.
+
+## Publishing first-party and community plugins
+
+The same API is used for Turan-maintained and community plugins. Keep each plugin
+in a separate folder or repository, give it a stable namespaced id (for example
+`turan.greetings`), increment its version, and publish a tagged source archive or
+a ZIP containing the plugin folder. Include runtime requirements and installation
+instructions. Compiled Rust plugins can ship an appropriate macOS executable as
+their entrypoint; users then need no Python or JavaScript runtime.
+
+API v1 uses manual download, folder installation, and reload. A catalog,
+automatic updates, package signatures, and verified publisher badges are not
+implemented; manifest text alone does not establish an official publisher.
+
+## Errors, limits, and trust
+
+- Stdout is limited to **1 MiB** and stderr to **8 KiB**, for queries and actions.
+  Exceeding either limit terminates the request.
+- Write diagnostic messages to stderr. Logs mixed into query stdout make it
+  invalid JSON. Nonzero exits show the status and captured stderr. Missing
+  runtimes, timeouts, invalid JSON, unsupported actions, and invalid items produce
+  a non-actionable error result without blocking other launcher searches.
+- One invalid item invalidates the whole response. Turan does not display a
+  partially validated action list.
+- Plugins are local programs, **not sandboxed**. They can access files, network,
+  and commands with the user's account and whatever macOS permissions apply to
+  Turan and its child processes. No per-plugin capability or permission isolation
+  is provided. Enable only code you trust and review updates before replacing an
+  enabled plugin. Output and runtime limits do not restrict filesystem or network
+  access and cannot contain a deliberately escaping process.
+- Turan does not install interpreters, download dependencies, or automatically
+  install/update plugins. Plugin authors must state runtime requirements.
+
+## Develop and test
+
+From the example directory, exercise the exact protocol without starting Turan:
+
+```sh
+printf '%s\n' '{"api_version":1,"type":"query","command":"greet","query":"Ada"}' | python3 plugin.py
+printf '%s\n' '{"api_version":1,"type":"action","command":"greet","query":"Ada","action_id":"save-greeting"}' | python3 plugin.py
+```
+
+The second command writes `last-greeting.txt` in the current directory. A name
+such as `Ada; echo example` remains query text; it is never executed by Turan.
+
+For another runtime, keep the JSON contract and change `entrypoint`, e.g.
+`["node", "plugin.js"]` or `["./my-compiled-plugin"]`. Your program must read a
+request, emit a response, and exit within the configured timeout. For an executable
+entrypoint, set its executable bit before distributing the folder.
+
+Before sharing a plugin, test empty and Unicode queries, no results, multiple
+results, each action, invalid input, nonzero exit behavior, and missing runtime
+diagnostics. Copy it into the plugins directory and verify the install, enable,
+query, disable, and reload flow in Turan. Remove the example output file before
+redistributing it.
+
+Select fields use the core Rust `ui::select::GlassSelect` component, shared independently of the plugin runtime.

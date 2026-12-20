@@ -16,6 +16,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 futures = "0.3"
 libc = "0.2"
 shlex = "2"
+security-framework = "3.7"
 global-hotkey = { version = "0.10", path = "vendor/global-hotkey" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg"] }

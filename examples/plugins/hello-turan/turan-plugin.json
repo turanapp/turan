@@ -1,0 +1,60 @@
+{
+  "api_version": 1,
+  "id": "hello-turan",
+  "name": "Hello Turan",
+  "version": "1.0.0",
+  "description": "A small example: copy a greeting, open documentation, or save a greeting.",
+  "entrypoint": [
+    "python3",
+    "plugin.py"
+  ],
+  "timeout_ms": 2000,
+  "commands": [
+    {
+      "id": "greet",
+      "title": "Hello Turan",
+      "keyword": "hello",
+      "description": "Type hello followed by a name.",
+      "view_id": "root"
+    }
+  ],
+  "preferences": [
+    {
+      "id": "greeting",
+      "label": "Greeting",
+      "type": "text",
+      "required": true,
+      "default": "Hello"
+    },
+    {
+      "id": "uppercase",
+      "label": "Uppercase",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "id": "repeat",
+      "label": "Repetitions",
+      "type": "number",
+      "min": 1,
+      "max": 3,
+      "default": 1
+    },
+    {
+      "id": "style",
+      "label": "Style",
+      "type": "select",
+      "choices": [
+        {
+          "label": "Friendly",
+          "value": "friendly"
+        },
+        {
+          "label": "Formal",
+          "value": "formal"
+        }
+      ],
+      "default": "friendly"
+    }
+  ]
+}
