@@ -18,6 +18,16 @@ use crate::search::{ResultAction, SearchProvider, SearchResult, title_score};
 
 pub const ACCESS_DENIED: &str =
     "Allow Turan to read Calendar in System Settings → Privacy & Security → Calendars.";
+pub const SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
+
+pub fn needs_settings() -> bool {
+    let status = unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) };
+    matches!(
+        status,
+        EKAuthorizationStatus::Denied | EKAuthorizationStatus::Restricted
+    )
+}
 
 pub struct CalendarCommand;
 

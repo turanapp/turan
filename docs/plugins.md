@@ -248,6 +248,8 @@ limits apply. Enter with no current results, or the submit button, sends a
 `text` plus the selected control values. Return an updated `search` screen with
 `items`; optional `markdown` can show a long result (up to 256 KiB). Search
 responses replace the current search page, retaining its control selections.
+Empty search text is submitted too: plugins can use it to list all installed
+items or return their own validation message when text is required.
 
 Typing or changing a control immediately invalidates old results and cancels
 pending work. It does not issue another script submission automatically. Enter

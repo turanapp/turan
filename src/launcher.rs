@@ -214,6 +214,7 @@ pub struct Launcher {
     _input_subscription: Subscription,
     _clipboard_subscription: Subscription,
     _currency_subscription: Subscription,
+    _calendar_activation: Subscription,
     _outside_click_task: Option<Task<()>>,
 }
 
@@ -419,6 +420,16 @@ impl Launcher {
             });
         })
         .detach();
+        let calendar_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && this
+                    .month_view
+                    .as_ref()
+                    .is_some_and(|view| !matches!(view.status, MonthStatus::RequestingAccess))
+            {
+                this.load_month_events(window, cx);
+            }
+        });
         let results = applications.search_commands(&providers, "");
         Self {
             providers,
@@ -473,6 +484,7 @@ impl Launcher {
             _outside_click_task: outside_click_task,
             _clipboard_subscription: clipboard_subscription,
             _currency_subscription: currency_subscription,
+            _calendar_activation: calendar_activation,
         }
     }
 
@@ -720,6 +732,10 @@ impl Launcher {
     }
 
     fn request_month_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if calendar::needs_settings() {
+            cx.open_url(calendar::SETTINGS_URL);
+            return;
+        }
         let Some(view) = &mut self.month_view else {
             return;
         };
@@ -2507,12 +2523,19 @@ impl Launcher {
                         ),
                         |panel| {
                             panel.child(
-                                keycap(palette, "Allow Calendar Access")
-                                    .id("allow-month-access")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_month_access(window, cx)
-                                    })),
+                                keycap(
+                                    palette,
+                                    if calendar::needs_settings() {
+                                        "Open Calendar Settings"
+                                    } else {
+                                        "Allow Calendar Access"
+                                    },
+                                )
+                                .id("allow-month-access")
+                                .cursor_pointer()
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.request_month_access(window, cx),
+                                )),
                             )
                         },
                     )
