@@ -6454,7 +6454,7 @@ dependencies = [
 
 [[package]]
 name = "turan"
-version = "0.2.1"
+version = "0.4.0"
 dependencies = [
  "accessibility-sys",
  "block2",

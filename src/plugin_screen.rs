@@ -170,11 +170,6 @@ impl PluginScreen {
             return;
         };
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            self.message = Some("Type text in the search bar to translate.".into());
-            cx.notify();
-            return;
-        }
         let mut values = page
             .form
             .as_ref()
