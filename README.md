@@ -12,4 +12,6 @@ Clipboard history and notes stay on your Mac. Weather and exchange rates use onl
 
 Extend Turan through **Settings → Plugins**: discover official plugins, install a compatible public GitHub Release, or add a local script plugin. Updates are checked in the background and installed only after review. See the [plugin developer guide](docs/plugins.md) and the [Hello Turan Python example](examples/plugins/hello-turan).
 
+The native [Bitwarden plugin](https://github.com/turanapp/bitwarden-plugin) supports personal login vaults, secure password copying and editing through the official Bitwarden CLI. It requires Turan 0.5.0 or later and an installed CLI.
+
 Turan is open source under the [MIT License](LICENSE).
