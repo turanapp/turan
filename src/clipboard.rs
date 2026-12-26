@@ -488,3 +488,365 @@ mod tests {
         assert!(matches!(&results[0].action, ResultAction::CopyImage(image) if image == &original));
     }
 }
+
+// Only clear Turan's own secret entry, never a newer or another app's entry.
+static SECRET_GUARD: std::sync::OnceLock<
+    std::sync::Mutex<Option<crate::plugin_scratch::Guardian>>,
+> = std::sync::OnceLock::new();
+static SECRET_CHANGE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+
+fn owned_secret(current: isize, recorded: isize, expected: isize) -> bool {
+    expected >= 0 && recorded == expected && current == expected
+}
+pub fn clear_secret() {
+    use std::sync::atomic::Ordering;
+    let expected = SECRET_CHANGE.load(Ordering::SeqCst);
+    clear_secret_at(expected);
+}
+fn clear_secret_at(expected: isize) {
+    use std::sync::atomic::Ordering;
+    let board = NSPasteboard::generalPasteboard();
+    if owned_secret(
+        board.changeCount(),
+        SECRET_CHANGE.load(Ordering::SeqCst),
+        expected,
+    ) {
+        board.clearContents();
+    }
+    if SECRET_CHANGE
+        .compare_exchange(expected, -1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        if let Some(guard) = SECRET_GUARD
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .take()
+        {
+            guard.release_detached();
+        }
+    }
+}
+fn publish_secret(board: &NSPasteboard, text: &str, owner_kind: &str) -> Result<isize, String> {
+    board.clearContents();
+    let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+    let transient = NSString::from_str("org.nspasteboard.TransientType");
+    let plain = NSString::from_str("public.utf8-plain-text");
+    let owner = NSString::from_str(owner_kind);
+    let kinds = objc2_foundation::NSArray::<NSString>::from_slice(&[
+        &concealed, &transient, &owner, &plain,
+    ]);
+    // No owner or lazy data provider is installed. Mark before publishing text.
+    unsafe {
+        board.declareTypes_owner(&kinds, None);
+    }
+    if !board.setString_forType(&NSString::from_str(""), &concealed)
+        || !board.setString_forType(&NSString::from_str(""), &transient)
+        || !board.setString_forType(&NSString::from_str(""), &owner)
+        || !board.setString_forType(&NSString::from_str(text), &plain)
+    {
+        board.clearContents();
+        return Err("Unable to publish a protected clipboard entry.".into());
+    }
+    Ok(board.changeCount())
+}
+fn owner_kind() -> Result<String, String> {
+    use std::io::Read;
+    let mut nonce = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut nonce))
+        .map_err(|_| "Clipboard ownership token unavailable.")?;
+    Ok(format!(
+        "app.turan.secret.{}",
+        nonce.iter().map(|v| format!("{v:02x}")).collect::<String>()
+    ))
+}
+pub fn write_secret(
+    secret: &crate::plugin_security::GrantedSecret,
+    cx: &mut App,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if !secret.valid() {
+        return Err("Vault session expired.".into());
+    }
+    let board = NSPasteboard::generalPasteboard();
+    let owner = owner_kind()?;
+    // Start and acknowledge the independent cleaner BEFORE publishing any text.
+    let mut guard = crate::plugin_scratch::Guardian::clipboard(&board.name().to_string(), &owner)?;
+    if !secret.valid() {
+        guard.release_detached();
+        return Err("Vault session expired.".into());
+    }
+    let count = publish_secret(&board, &secret.text.0, &owner)?;
+    let clear_after = secret.remaining(Duration::from_secs(30));
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "Clock unavailable.")?
+        .as_millis()
+        + clear_after.as_millis();
+    if guard
+        .activate_clipboard(count, expires, clear_after)
+        .is_err()
+        || !secret.valid()
+    {
+        if board.changeCount() == count {
+            board.clearContents();
+        }
+        guard.release_detached();
+        return Err("Protected clipboard unavailable.".into());
+    }
+    SECRET_CHANGE.store(count, Ordering::SeqCst);
+    if let Some(previous) = SECRET_GUARD
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .replace(guard)
+    {
+        previous.release_detached();
+    }
+    cx.spawn(async move |_| {
+        gpui::Timer::after(clear_after).await;
+        clear_secret_at(count);
+    })
+    .detach();
+    Ok(())
+}
+
+pub fn sweep_secret_guardian() {
+    let failed = SECRET_GUARD
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|guard| !guard.healthy());
+    if failed {
+        clear_secret();
+    }
+}
+
+fn clipboard_deadline(
+    started: std::time::Instant,
+    now: std::time::Instant,
+    wall_now: u128,
+    wall_expires: u128,
+    max_ms: u64,
+) -> std::time::Instant {
+    // A wall-clock rollback or delayed activation can never extend the
+    // independently enforced monotonic lifetime measured from helper startup.
+    (started + Duration::from_millis(max_ms.min(30000)))
+        .min(now + Duration::from_millis(wall_expires.saturating_sub(wall_now).min(30000) as u64))
+}
+
+/// Independent EOF/deadline cleaner. It reads only types and change counters;
+/// the helper never receives or reads the password text.
+pub fn guardian_main(board_name: &str, owner_kind: &str) -> Result<(), String> {
+    use std::{
+        io::{Read, Write},
+        os::fd::AsRawFd,
+        time::Instant,
+    };
+    if !owner_kind
+        .strip_prefix("app.turan.secret.")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("Invalid clipboard ownership token.".into());
+    }
+    let general = NSPasteboard::generalPasteboard();
+    if board_name != general.name().to_string()
+        && !board_name.starts_with("app.turan.security-test.")
+    {
+        return Err("Invalid clipboard target.".into());
+    }
+    let board = NSPasteboard::pasteboardWithName(&NSString::from_str(board_name));
+    let input = std::io::stdin();
+    unsafe {
+        libc::fcntl(input.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    std::io::stdout()
+        .write_all(b"READY\n")
+        .map_err(|_| "Clipboard guardian unavailable.")?;
+    std::io::stdout()
+        .flush()
+        .map_err(|_| "Clipboard guardian unavailable.")?;
+    let mut bytes = Vec::new();
+    let mut count = None;
+    let started = Instant::now();
+    let mut deadline = started + Duration::from_secs(3);
+    loop {
+        let mut buffer = [0u8; 128];
+        match input.lock().read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&buffer[..n]);
+                if bytes.len() > 128 {
+                    break;
+                }
+                if count.is_none() && bytes.last() == Some(&b'\n') {
+                    let Ok(message) = std::str::from_utf8(&bytes) else {
+                        break;
+                    };
+                    let parts: Vec<_> = message.split_whitespace().collect();
+                    if parts.len() != 3 {
+                        break;
+                    }
+                    let (Ok(counter), Ok(expires), Ok(max_ms)) = (
+                        parts[0].parse::<isize>(),
+                        parts[1].parse::<u128>(),
+                        parts[2].parse::<u64>(),
+                    ) else {
+                        break;
+                    };
+                    count = Some(counter);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    deadline = clipboard_deadline(started, Instant::now(), now, expires, max_ms);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let types = board.types();
+    let owned = types.as_ref().is_some_and(|types| {
+        types.containsObject(&NSString::from_str(owner_kind))
+            && types.containsObject(&NSString::from_str("org.nspasteboard.ConcealedType"))
+    });
+    if owned && count.is_none_or(|count| board.changeCount() == count) {
+        board.clearContents();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    #[test]
+    fn stale_cleanup_never_removes_newer_clipboard_content() {
+        assert!(owned_secret(7, 7, 7));
+        assert!(!owned_secret(8, 7, 7));
+        assert!(!owned_secret(8, 8, 7));
+        assert!(!owned_secret(8, -1, 8));
+        assert!(!owned_secret(-1, -1, -1));
+    }
+    #[test]
+    fn clipboard_clock_rollback_and_delayed_activation_do_not_extend_lifetime() {
+        let start = std::time::Instant::now();
+        let latest = start + Duration::from_millis(500);
+        assert_eq!(clipboard_deadline(start, start, 1000, 2000, 500), latest);
+        assert_eq!(
+            clipboard_deadline(start, start + Duration::from_secs(5), 0, 2000, 500),
+            latest
+        );
+        assert_eq!(clipboard_deadline(start, start, 2500, 2000, 500), start);
+    }
+    fn private_board() -> objc2::rc::Retained<NSPasteboard> {
+        NSPasteboard::pasteboardWithName(&NSString::from_str(&format!(
+            "app.turan.security-test.{}",
+            owner_kind().unwrap()
+        )))
+    }
+    #[test]
+    #[ignore = "Uses only an isolated named macOS pasteboard, never the user's clipboard"]
+    fn native_clipboard_guardian_cleans_on_eof_and_deadline() {
+        for timeout in [false, true] {
+            let board = private_board();
+            let owner = owner_kind().unwrap();
+            let mut guard =
+                crate::plugin_scratch::Guardian::clipboard(&board.name().to_string(), &owner)
+                    .unwrap();
+            let count = publish_secret(&board, "SYNTHETIC_CLIPBOARD_TOKEN", &owner).unwrap();
+            let types = board.types().unwrap();
+            assert!(types.containsObject(&NSString::from_str("org.nspasteboard.ConcealedType")));
+            assert!(types.containsObject(&NSString::from_str("org.nspasteboard.TransientType")));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            guard
+                .activate_clipboard(
+                    count,
+                    now + if timeout { 100 } else { 30000 },
+                    Duration::from_millis(if timeout { 100 } else { 30000 }),
+                )
+                .unwrap();
+            if !timeout {
+                drop(guard);
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(guard);
+            }
+            assert!(
+                !board
+                    .types()
+                    .is_some_and(|types| types.containsObject(&NSString::from_str(&owner)))
+            );
+            board.clearContents();
+        }
+    }
+    #[test]
+    #[ignore = "Uses only an isolated named macOS pasteboard"]
+    fn native_clipboard_guardian_preserves_newer_content_and_handles_pre_activation_eof() {
+        for activate in [false, true] {
+            let board = private_board();
+            let owner = owner_kind().unwrap();
+            let mut guard =
+                crate::plugin_scratch::Guardian::clipboard(&board.name().to_string(), &owner)
+                    .unwrap();
+            let count = publish_secret(&board, "SYNTHETIC_CLIPBOARD_TOKEN", &owner).unwrap();
+            if activate {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                guard
+                    .activate_clipboard(count, now + 30000, Duration::from_secs(30))
+                    .unwrap();
+                board.clearContents();
+                board.setString_forType(
+                    &NSString::from_str("NEW_SYNTHETIC_CONTENT"),
+                    &NSString::from_str("public.utf8-plain-text"),
+                );
+            }
+            drop(guard);
+            if activate {
+                assert_eq!(
+                    board
+                        .stringForType(&NSString::from_str("public.utf8-plain-text"))
+                        .unwrap()
+                        .to_string(),
+                    "NEW_SYNTHETIC_CONTENT"
+                );
+            } else {
+                assert!(
+                    !board
+                        .types()
+                        .is_some_and(|types| types.containsObject(&NSString::from_str(&owner)))
+                );
+            }
+            board.clearContents();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_crash_clipboard(board_name: &str) -> crate::plugin_scratch::Guardian {
+    assert!(board_name.starts_with("app.turan.security-test."));
+    let board = NSPasteboard::pasteboardWithName(&NSString::from_str(board_name));
+    let owner = owner_kind().unwrap();
+    let mut guard = crate::plugin_scratch::Guardian::clipboard(board_name, &owner).unwrap();
+    let count = publish_secret(&board, "SYNTHETIC_CRASH_CLIPBOARD_TOKEN", &owner).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    guard
+        .activate_clipboard(count, now + 30000, Duration::from_secs(30))
+        .unwrap();
+    guard
+}

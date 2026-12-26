@@ -1548,7 +1548,9 @@ impl Launcher {
                 self.open_calendar(window, cx);
                 return;
             }
-            ResultAction::Info
+            ResultAction::RevealSecret(_)
+            | ResultAction::SecureCopy(_)
+            | ResultAction::Info
             | ResultAction::CalendarEvent(_)
             | ResultAction::WeatherForecast { .. } => return,
             ResultAction::OpenWeather => {
@@ -3019,7 +3021,7 @@ impl Render for Launcher {
                                 !matches!(
                                     selected_action,
                                     Some(
-                                        ResultAction::Info
+                                        ResultAction::RevealSecret(_) | ResultAction::SecureCopy(_) | ResultAction::Info
                                             | ResultAction::CalendarEvent(_)
                                             | ResultAction::WeatherForecast { .. }
                                     )

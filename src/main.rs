@@ -23,8 +23,10 @@ mod performance;
 mod performance_apps;
 mod plugin_form;
 mod plugin_install;
+mod plugin_scratch;
 mod plugin_screen;
 mod plugin_secrets;
+mod plugin_security;
 mod plugin_settings;
 mod plugins;
 mod search;
@@ -60,6 +62,27 @@ struct Windows {
 impl gpui::Global for Windows {}
 
 fn main() {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--turan-scratch-guardian")
+    {
+        let ok = args.len() == 3
+            && plugin_scratch::guardian_main(std::path::Path::new(&args[2])).is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--turan-clipboard-guardian")
+    {
+        let ok = args.len() == 4
+            && clipboard::guardian_main(
+                args[2].to_str().unwrap_or(""),
+                args[3].to_str().unwrap_or(""),
+            )
+            .is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     let initial_target = window_management::frontmost_pid();
     let applications = Applications::discover();
     let app = Application::new().with_assets(command_icons::CommandAssets);
@@ -74,6 +97,44 @@ fn main() {
         cx.set_global(Windows::default());
         gpui_component::init(cx);
         library::Library::init(cx);
+        plugin_security::install();
+        cx.background_spawn(async {
+            match plugin_scratch::cleanup_abandoned()
+                .and_then(|_| plugin_scratch::cleanup_legacy_plaintext())
+                .and_then(|_| plugin_secrets::delete_legacy_bitwarden_sessions())
+            {
+                Ok(()) => plugin_security::migration_complete(),
+                Err(error) => eprintln!("{error}"),
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            let mut epoch = plugin_security::epoch();
+            loop {
+                gpui::Timer::after(std::time::Duration::from_millis(100)).await;
+                plugin_security::sweep();
+                let _ = cx.update(|_| clipboard::sweep_secret_guardian());
+                let changed = epoch != plugin_security::epoch();
+                if changed {
+                    epoch = plugin_security::epoch();
+                    if cx
+                        .update(|cx| {
+                            clipboard::clear_secret();
+                            cx.refresh_windows();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        cx.on_app_quit(|_| async {
+            plugin_security::invalidate_all();
+            clipboard::clear_secret();
+        })
+        .detach();
         plugins::Plugins::init(cx);
         shutdown::ShutdownSchedule::init(cx);
         launcher::bind_keys(cx);

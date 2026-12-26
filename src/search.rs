@@ -22,6 +22,12 @@ pub struct SearchResult {
 }
 
 pub enum ResultAction {
+    SecureCopy(
+        Arc<dyn Fn() -> Result<crate::plugin_security::GrantedSecret, String> + Send + Sync>,
+    ),
+    RevealSecret(
+        Arc<dyn Fn() -> Result<crate::plugin_security::GrantedSecret, String> + Send + Sync>,
+    ),
     Run(Arc<dyn Fn() -> io::Result<()> + Send + Sync>),
     Copy(String),
     CopyImage(Arc<Image>),

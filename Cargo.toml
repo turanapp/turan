@@ -12,7 +12,7 @@ gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 gpui-component = "=0.5.1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSAppearance", "NSResponder", "NSBitmapImageRep", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "NSEvent", "block2", "libc", "objc2-core-graphics"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSLocale", "NSPredicate", "NSString", "NSUserDefaults", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSLocale", "block2", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSPredicate", "NSString", "NSUserDefaults", "NSURL"] }
 futures = "0.3"
 libc = "0.2"
 shlex = "2"
@@ -29,6 +29,7 @@ serde_json = "1"
 ureq = "3"
 semver = "1"
 sha2 = "0.10"
+zeroize = "1.9"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tempfile = "3"
 objc2-core-location = { version = "0.3.2", default-features = false, features = ["std", "block2", "CLLocation", "CLLocationManager", "CLLocationManagerDelegate", "CLGeocoder", "CLPlacemark"] }
@@ -39,4 +40,5 @@ raw-window-handle = "0.6"
 objc2-event-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKTypes", "EKObject"] }
 
 [dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }
 tempfile = "3"

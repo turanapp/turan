@@ -893,6 +893,7 @@ mod tests {
             directory,
             enabled: false,
             preferences: Default::default(),
+            session: crate::plugin_security::Session::new(),
         }
     }
     fn root() -> (tempfile::TempDir, PathBuf) {

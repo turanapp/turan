@@ -9,7 +9,7 @@ use gpui_component::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +17,7 @@ pub enum FieldType {
     Text,
     Textarea,
     Secret,
+    Password,
     Number,
     Boolean,
     Select,
@@ -34,6 +35,10 @@ pub struct Field {
     #[serde(default)]
     pub required: bool,
     #[serde(default)]
+    pub secret_scope: Vec<String>,
+    #[serde(default)]
+    pub unlock_only: bool,
+    #[serde(default)]
     pub default: Value,
     #[serde(default)]
     pub choices: Vec<Choice>,
@@ -47,7 +52,7 @@ impl Field {
             return self.default.clone();
         }
         match self.kind {
-            FieldType::Text | FieldType::Textarea | FieldType::Secret => {
+            FieldType::Text | FieldType::Textarea | FieldType::Password | FieldType::Secret => {
                 Value::String(String::new())
             }
             FieldType::Number => serde_json::json!(self.min.unwrap_or(0.)),
@@ -69,9 +74,12 @@ impl Field {
                         .as_str()
                         .is_some_and(|s| s.len() <= 4096 && !s.contains(['\r', '\n', '\0']))
             }
-            FieldType::Text | FieldType::Textarea => value.as_str().is_some_and(|s| {
-                s.len() <= 16384 && (!enforce_required || !self.required || !s.trim().is_empty())
-            }),
+            FieldType::Text | FieldType::Textarea | FieldType::Password => {
+                value.as_str().is_some_and(|s| {
+                    s.len() <= 16384
+                        && (!enforce_required || !self.required || !s.trim().is_empty())
+                })
+            }
             FieldType::Number => value.as_f64().is_some_and(|n| {
                 n.is_finite() && self.min.is_none_or(|m| n >= m) && self.max.is_none_or(|m| n <= m)
             }),
@@ -104,6 +112,25 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
         {
             return Err("Fields need unique ids, short labels, and valid numeric bounds.".into());
         }
+        if field.unlock_only && !matches!(field.kind, FieldType::Secret) {
+            return Err("Only secret preferences can be unlock-only.".into());
+        }
+        if !field.secret_scope.is_empty() {
+            let mut scope_ids = HashSet::new();
+            if !matches!(field.kind, FieldType::Secret)
+                || field.secret_scope.len() > 8
+                || field.secret_scope.iter().any(|id| {
+                    !scope_ids.insert(id)
+                        || !fields.iter().any(|f| {
+                            &f.id == id && matches!(f.kind, FieldType::Text | FieldType::Select)
+                        })
+                })
+            {
+                return Err(
+                    "Secret scope must reference 1–8 distinct text/select preferences.".into(),
+                );
+            }
+        }
         if matches!(field.kind, FieldType::Select) {
             let mut values = HashSet::new();
             if field.choices.is_empty()
@@ -120,7 +147,7 @@ pub fn validate_fields(fields: &[Field]) -> Result<(), String> {
         } else if !field.choices.is_empty() {
             return Err("Only select fields have choices.".into());
         }
-        if matches!(field.kind, FieldType::Secret)
+        if matches!(field.kind, FieldType::Secret | FieldType::Password)
             && !field.default.is_null()
             && field.default != Value::String(String::new())
         {
@@ -160,6 +187,7 @@ pub struct PluginForm {
     error: Option<String>,
     cleared_secrets: HashSet<String>,
     _subscriptions: Vec<Subscription>,
+    input_subscriptions: HashMap<String, Subscription>,
 }
 impl EventEmitter<Submit> for PluginForm {}
 impl EventEmitter<Edited> for PluginForm {}
@@ -173,12 +201,13 @@ impl PluginForm {
     ) -> Self {
         let values = values(&fields, &initial, false).unwrap_or_default();
         let mut subscriptions = Vec::new();
+        let mut input_subscriptions = HashMap::new();
         let inputs = fields
             .iter()
             .filter(|f| {
                 matches!(
                     f.kind,
-                    FieldType::Text | FieldType::Textarea | FieldType::Secret | FieldType::Number
+                    FieldType::Text | FieldType::Textarea | FieldType::Password | FieldType::Secret | FieldType::Number
                 )
             })
             .map(|f| {
@@ -194,14 +223,14 @@ impl PluginForm {
                 let input = cx.new(|cx| {
                     let state = InputState::new(window, cx)
                         .default_value(value)
-                        .masked(matches!(f.kind, FieldType::Secret));
+                        .masked(matches!(f.kind, FieldType::Secret | FieldType::Password));
                     if multiline {
                         state.multi_line(true).rows(4)
                     } else {
                         state
                     }
                 });
-                subscriptions.push(cx.subscribe(&input, move |this, _, event, cx| {
+                input_subscriptions.insert(f.id.clone(), cx.subscribe(&input, move |this, _, event, cx| {
                     if matches!(event, InputEvent::PressEnter { secondary } if *secondary == multiline) {
                         this.submit(cx);
                     }
@@ -239,6 +268,7 @@ impl PluginForm {
             error: None,
             cleared_secrets: HashSet::new(),
             _subscriptions: subscriptions,
+            input_subscriptions,
         }
     }
     pub fn compact(mut self) -> Self {
@@ -258,13 +288,20 @@ impl PluginForm {
         values
     }
     pub fn clear_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (id, input) in &self.inputs {
-            if self
-                .fields
-                .iter()
-                .any(|field| field.id == *id && matches!(field.kind, FieldType::Secret))
-            {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+        for (id, input) in &mut self.inputs {
+            if self.fields.iter().any(|field| {
+                field.id == *id && matches!(field.kind, FieldType::Secret | FieldType::Password)
+            }) {
+                // set_value ignores history but does not erase undo/redo. A
+                // fresh entity makes previous secret edits unreachable by Undo.
+                let replacement = cx.new(|cx| InputState::new(window, cx).masked(true));
+                let subscription = cx.subscribe(&replacement, |this, _, event, cx| {
+                    if matches!(event, InputEvent::PressEnter { secondary: false }) {
+                        this.submit(cx);
+                    }
+                });
+                self.input_subscriptions.insert(id.clone(), subscription);
+                *input = replacement;
                 self.values.remove(id);
             }
         }
@@ -314,11 +351,7 @@ impl Render for PluginForm {
             .line_height(px(18.))
             .when(!self.compact, |form| form.flex_col())
             .when(self.compact, |form| {
-                form.flex_row()
-                    .justify_end()
-                    .w_full()
-                    .items_center()
-                    .min_h(px(30.))
+                form.flex_row().justify_end().items_center().min_h(px(30.))
             })
             .gap(px(8.))
             .children(self.fields.iter().enumerate().map(|(index, field)| {
@@ -326,16 +359,40 @@ impl Render for PluginForm {
                     FieldType::Text
                     | FieldType::Textarea
                     | FieldType::Secret
-                    | FieldType::Number => Input::new(
-                        &self
-                            .inputs
-                            .iter()
-                            .find(|(id, _)| id == &field.id)
-                            .unwrap()
-                            .1,
-                    )
-                    .small()
-                    .into_any_element(),
+                    | FieldType::Password
+                    | FieldType::Number => {
+                        let input = Input::new(
+                            &self
+                                .inputs
+                                .iter()
+                                .find(|(id, _)| id == &field.id)
+                                .unwrap()
+                                .1,
+                        )
+                        .small();
+                        div()
+                            .w_full()
+                            .when(
+                                matches!(field.kind, FieldType::Password | FieldType::Secret),
+                                |container| {
+                                    container
+                                        .capture_action(
+                                            |_: &gpui_component::input::Copy, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            },
+                                        )
+                                        .capture_action(
+                                            |_: &gpui_component::input::Cut, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            },
+                                        )
+                                },
+                            )
+                            .child(input)
+                            .into_any_element()
+                    }
                     FieldType::Boolean => {
                         let id = field.id.clone();
                         Switch::new(("plugin-field", index))
@@ -364,7 +421,7 @@ impl Render for PluginForm {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .when(self.compact, |field| field.w(px(150.)))
+                    .when(self.compact, |field| field.w(px(118.)))
                     .gap(px(4.))
                     .when(!self.compact, |row| {
                         row.child(
@@ -411,6 +468,9 @@ impl Render for PluginForm {
             .child(
                 div()
                     .id("submit-plugin-form")
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .px(px(10.))
                     .py(px(if self.compact { 3. } else { 6. }))
                     .rounded(px(6.))
@@ -499,5 +559,59 @@ mod tests {
         let mut schema = fields();
         schema[1].min = Some(5.);
         assert!(validate_fields(&schema).is_err());
+    }
+    #[test]
+    fn secret_scopes_cannot_reference_missing_or_secret_preferences() {
+        for fields in [
+            serde_json::json!([{"id":"key","label":"Key","type":"secret","secret_scope":["missing"]}]),
+            serde_json::json!([{"id":"key","label":"Key","type":"secret","secret_scope":["key"]}]),
+            serde_json::json!([{"id":"key","label":"Key","type":"text","secret_scope":["key"]}]),
+        ] {
+            assert!(
+                validate_fields(&serde_json::from_value::<Vec<Field>>(fields).unwrap()).is_err()
+            );
+        }
+    }
+    #[gpui::test]
+    fn password_copy_cut_and_undo_do_not_recover_a_cleared_secret(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut form = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| PluginForm::new(
+                serde_json::from_value(serde_json::json!([{"id":"password","label":"Password","type":"password","required":true}])).unwrap(),
+                Map::new(), "Submit".into(), window, cx));
+            form = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let form = form.unwrap();
+        let input = cx.update(|_, cx| form.read(cx).inputs[0].1.clone());
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.focus(window, cx));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".into()));
+        });
+        cx.simulate_input("SYNTHETIC_PASSWORD");
+        cx.dispatch_action(gpui_component::input::SelectAll);
+        cx.dispatch_action(gpui_component::input::Copy);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("sentinel")
+            )
+        });
+        cx.dispatch_action(gpui_component::input::Cut);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("sentinel")
+            )
+        });
+        cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), "SYNTHETIC_PASSWORD"));
+        form.update_in(cx, |form, window, cx| form.clear_secret_inputs(window, cx));
+        let cleared = cx.update(|_, cx| form.read(cx).inputs[0].1.clone());
+        assert_ne!(input.entity_id(), cleared.entity_id());
+        cx.update(|window, cx| cleared.update(cx, |input, cx| input.focus(window, cx)));
+        cx.dispatch_action(gpui_component::input::Undo);
+        cx.dispatch_action(gpui_component::input::Redo);
+        cx.update(|_, cx| assert_eq!(cleared.read(cx).value().as_str(), ""));
     }
 }
