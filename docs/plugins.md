@@ -454,3 +454,149 @@ query, disable, and reload flow in Turan. Remove the example output file before
 redistributing it.
 
 Select fields use the core Rust `ui::select::GlassSelect` component, shared independently of the plugin runtime.
+
+## Item action menus and password-manager controls
+
+List and search items may include an optional `actions` array, using the same
+item schema. In native plugin screens, **⌘K** opens the selected item's searchable
+menu. Up/Down, Enter and Escape navigate, activate and dismiss it. Menus permit
+up to 50 actions and one level only. Existing plugins without `actions` keep
+their current behavior. Query results in the main launcher do not render these
+menus; open a native screen to use them.
+
+```json
+{"id":"login-1","title":"Example","action":{"type":"view","view_id":"login-1"},"actions":[{"id":"copy","title":"Copy Password","action":{"type":"secure_copy","action_id":"password:login-1"}}]}
+```
+
+Native screens also support `secure_copy` and `reveal_secret` actions. Both
+request the secret on activation, via a fresh process request of type
+`secure_copy`, with the specified `action_id` and the current command/view context.
+Return exactly `{"text":"the secret"}` (at most 16 KiB). No secret belongs in the
+item itself. These actions are only activated inside native plugin screens.
+
+`secure_copy` writes a concealed/transient macOS pasteboard entry. Turan history
+ignores it. A cleaner starts before publishing text and clears it within 30 seconds, or
+at the earlier session deadline, only while Turan still owns the entry. It also
+cleans on the parent process exiting, including SIGKILL; it never receives or
+reads the password text. Lock, sleep and normal app exit clear the entry too.
+Other clipboard readers can still read it. `reveal_secret`
+displays text temporarily in the screen and hides it after 15 seconds or on
+navigation. Plugins remain responsible for authenticating each fetch and checking
+that the vault has not expired or locked.
+
+Form fields support `"type":"password"` for transient, masked text. Password
+fields cannot have nonempty defaults and are rejected in manifest preferences;
+use `secret` for Keychain-backed preferences. Password fields enforce the normal
+16 KiB text limit and `required` rule. The host replaces password inputs after
+submission and when leaving the form, discarding the reachable undo/redo state.
+Copy and Cut actions on password/secret inputs are intercepted, including menu
+actions, to prevent unmarked secret clipboard entries. Submission errors do not echo plugin
+stderr containing submitted values. Password values are not automatically saved
+in Keychain or preferences.
+
+Search and form responses can set `"reset_navigation":true` to discard previous
+pages when accepted, for example after login, lock or a successful mutation.
+Search, form and detail responses can specify an expiration with both
+`"expires_at":1790000000` (Unix seconds) and `"expiry_view_id":"vault"`.
+At that time, the host clears screen history, drafts and revealed secrets,
+cancels pending work, and reloads that route. An individual timer is capped at
+24 hours. The plugin must independently enforce the deadline on every request;
+UI timers do not revoke tokens or run when the application is closed.
+
+Each invocation receives `TURAN_PLUGIN_TEMP_DIR`, a private host-owned scratch
+directory. Use it for temporary sensitive state instead of persistent package
+files. The host kills the process group before deleting this directory on
+completion, errors, cancellation and timeouts. It is not persistent storage and
+is not a RAM filesystem. A host crash, forced host termination or power loss can
+leave files behind; it does not guarantee secure erasure.
+
+### Volatile sessions for sensitive plugins
+
+A manifest can opt into `"volatile_session":true`. This changes only that plugin's
+response protocol: **every** successful response is an envelope:
+
+```json
+{"response":{"type":"form","title":"Unlock","reset_navigation":true,"fields":[{"id":"password","label":"Master password","type":"password","required":true}],"action_id":"unlock","submit_label":"Unlock"},"session":null}
+```
+
+An unlocked response may return `session` as
+`{"data":"opaque private state","ttl_seconds":300,"expires_at":1790000000}`.
+`data` is at most 8 MiB and is passed as the next request's optional `session`
+string. It is stored only in the native host's memory, never SQLite, Keychain,
+usage records or a package file. The host zeroizes its retained opaque buffer
+when dropped. Framework/interpreter memory is not guaranteed to be completely
+wiped. TTL must be 1–2592000 seconds (up to 30 days); the absolute Unix deadline and an existing
+monotonic deadline can only shorten it. Only an explicit `submit` action named
+`unlock` can establish a session. Returning `session:null`, an error,
+cancellation, invalid response, plugin closure, reload/disable, settings changes,
+OS lock/sleep/session changes or app exit revokes access. A generation stamp also
+rejects queued requests, delayed clipboard/reveal results and stale responses
+following invalidation. A live session's deadline is never extended by activity.
+
+For these invocations, when an unlock or existing session is involved,
+`TURAN_PLUGIN_TEMP_DIR` is a private mounted encrypted disk image instead of an
+ordinary temporary directory, and `TURAN_PLUGIN_ENCRYPTED_TEMP=1`. Encryption uses
+macOS DiskImages (AES-256) and a system-random per-invocation key kept only in
+native memory and sent through stdin. The container is 0600 and its containing
+directory and mount are 0700. Creation/attachment/guardian failure aborts the
+request; there is no plaintext fallback. OS-provided encryption protects the
+image at rest, not against code running as the user while it is mounted.
+
+An independent mode of the signed host executable watches a close-on-exec pipe.
+When the parent exits or is killed, it detaches and removes the mount. The helper
+receives only a private filesystem path, never credentials or the image key.
+The host also checks helper liveness during requests. Abandoned mounts and legacy
+plaintext CLI scratch are cleaned on startup; cleanup failure prevents sensitive
+sessions from being enabled. No launch agent, persistent service or plugin-owned
+detached daemon is installed. If the OS itself stops, the remaining disk image
+is encrypted with a key that was not persisted.
+
+`{"type":"lock_session","view_id":"lock"}` revokes the current session locally
+before loading the target view. **⌘⇧L** locks a sensitive plugin even while work is
+pending. Sensitive screens clear owned clipboard content on navigation as well.
+Native plugins remain trusted local code; these controls are not an OS sandbox.
+
+Secret preferences may declare `"secret_scope":["server_url","client_id"]`.
+Dependencies must name distinct non-secret text/select preferences. The Keychain
+identity includes these exact values; changing them requires a fresh secret,
+removes the prior scoped secret after a successful transactional save, and never
+falls back to the old unscoped credential. Secret preferences with
+`"unlock_only":true` are read/sent only for `submit`/`unlock`; this flag requires
+volatile sessions. Prefer it for authentication credentials that ordinary vault
+operations do not need.
+
+
+### Interactive sign-in verification
+
+A volatile plugin may also declare `"interactive_auth":true`. For only the
+`submit`/`unlock` invocation, the host keeps stdin open after its first JSON line.
+The plugin must read that initial request with a line reader, not a read-to-EOF
+operation. It may emit a line `{"turan_auth_challenge":"two_factor"}` or
+`{"turan_auth_challenge":"device_verification"}` and flush stdout. The native
+screen temporarily shows a masked verification-code input and returns a single
+`{"code":"…"}` JSON line on the same pipe. The process remains bounded by its
+ordinary timeout and cancellation rules; no daemon is started.
+
+Only those fixed challenge kinds are accepted. The host never renders arbitrary
+CLI prompt/diagnostic text. Replies are single-use, matched to request generation,
+challenge ID and security epoch. Screen lock, cancellation and process completion
+remove the reply channel/input. Codes are never command arguments, preferences,
+query text, view IDs or log output. The final stdout line remains the ordinary
+volatile-session response envelope. Forms may include an optional plain-text
+`message` (at most 1000 bytes) for safe validation feedback.
+
+
+Sensitive plugins may declare `read_only_views` (exact routes, or a trailing `:`
+route prefix) and `read_only_actions` (exact submit action IDs). Cancellation of
+these requests preserves an existing native session; authentication and mutation
+cancellation still revoke it. Never declare a mutating route/action read-only.
+`reuse_encrypted_scratch` defaults to false. Opted-in clients must put all CLI
+files in per-request `turan-bw-` directories, which the host removes before reusing
+the encrypted mount. `Item.kind` may be `action` or `password` to label list rows.
+
+
+Detail screens may provide an optional `fields` array of `{ "label": "Username",
+"value": "example" }` objects. These use aligned native label/value rows, separate
+from Markdown and actions. At most 16 fields are accepted, with labels up to 100
+characters and values up to 8192 bytes. Password fields must remain masked; use
+secure-copy/reveal actions to request sensitive values only on activation.

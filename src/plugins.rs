@@ -53,6 +53,16 @@ pub struct Manifest {
     pub commands: Vec<PluginCommand>,
     #[serde(default)]
     pub preferences: Vec<crate::plugin_form::Field>,
+    #[serde(default)]
+    pub volatile_session: bool,
+    #[serde(default)]
+    pub interactive_auth: bool,
+    #[serde(default)]
+    pub read_only_views: Vec<String>,
+    #[serde(default)]
+    pub read_only_actions: Vec<String>,
+    #[serde(default)]
+    pub reuse_encrypted_scratch: bool,
 }
 
 fn default_timeout() -> u64 {
@@ -76,6 +86,7 @@ pub struct Plugin {
     pub directory: PathBuf,
     pub enabled: bool,
     pub preferences: serde_json::Map<String, serde_json::Value>,
+    pub(crate) session: Arc<crate::plugin_security::Session>,
 }
 
 #[derive(Default)]
@@ -137,6 +148,7 @@ impl Plugins {
     }
 
     pub fn reload(&mut self) {
+        crate::plugin_security::invalidate_all();
         if self.root.as_os_str().is_empty() {
             return;
         }
@@ -168,6 +180,7 @@ impl Plugins {
                                         values.remove(&field.id);
                                     }
                                 }
+                                plugin.session.invalidate();
                                 plugin.preferences = values;
                             }
                             Err(error) => catalog.errors.push(format!(
@@ -221,11 +234,36 @@ impl Plugins {
                 continue;
             }
             let value = values.remove(&field.id).unwrap_or(serde_json::Value::Null);
-            let previous = store.read(id, &plugin.directory, &field.id)?;
+            let key = crate::plugin_secrets::storage_key(field, &values);
+            let previous = store.read(id, &plugin.directory, &key)?;
+            let old_key = crate::plugin_secrets::storage_key(field, &plugin.preferences);
+            let scope_changed = old_key != key;
+            if field.required && scope_changed && value.as_str().is_none_or(str::is_empty) {
+                return Err(format!(
+                    "Re-enter {} after changing its server or account.",
+                    field.label
+                ));
+            }
+            if scope_changed {
+                let old = store.read(id, &plugin.directory, &old_key)?;
+                updates.push((old_key, old, None));
+            }
+            if !field.secret_scope.is_empty() {
+                let legacy = store.read(id, &plugin.directory, &field.id)?;
+                if legacy.is_some() {
+                    updates.push((field.id.clone(), legacy, None));
+                }
+            }
+            if scope_changed && !field.required && value.as_str().is_none_or(str::is_empty) {
+                // Optional API auth must not become mandatory for password login.
+                // Drop both scopes rather than reusing any target credential.
+                updates.push((key, previous, None));
+                continue;
+            }
             match value {
-                serde_json::Value::Null => updates.push((field.id.clone(), previous, None)),
+                serde_json::Value::Null => updates.push((key.clone(), previous, None)),
                 serde_json::Value::String(value) if !value.is_empty() => {
-                    updates.push((field.id.clone(), previous, Some(value)))
+                    updates.push((key.clone(), previous, Some(value)))
                 }
                 _ if field.required && previous.as_deref().is_none_or(str::is_empty) => {
                     return Err(format!("Enter {} before saving settings.", field.label));
@@ -264,6 +302,7 @@ impl Plugins {
             }
             return Err(error);
         }
+        plugin.session.invalidate();
         plugin.preferences = values;
         Ok(())
     }
@@ -281,6 +320,9 @@ impl Plugins {
              ON CONFLICT(plugin_id) DO UPDATE SET directory = excluded.directory, enabled = excluded.enabled",
             params![id, plugin.directory.to_string_lossy(), enabled],
         ).map_err(|error| error.to_string())?;
+        if !enabled {
+            plugin.session.invalidate();
+        }
         plugin.enabled = enabled;
         Ok(())
     }
@@ -319,6 +361,21 @@ fn required_text(value: &str, max: usize) -> bool {
 
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     crate::plugin_form::validate_fields(&manifest.preferences)?;
+    if manifest.interactive_auth && !manifest.volatile_session {
+        return Err("Interactive authentication requires volatile sessions.".into());
+    }
+    if !manifest.volatile_session && manifest.preferences.iter().any(|field| field.unlock_only) {
+        return Err("Unlock-only credentials require volatile sessions.".into());
+    }
+    if manifest
+        .preferences
+        .iter()
+        .any(|field| matches!(field.kind, crate::plugin_form::FieldType::Password))
+    {
+        return Err(
+            "Password fields are transient form inputs. Use secret for preferences.".into(),
+        );
+    }
     if manifest.api_version != API_VERSION {
         return Err("Unsupported api_version; expected 1.".into());
     }
@@ -440,6 +497,7 @@ fn discover(root: &Path) -> Catalog {
                 directory,
                 enabled: false,
                 preferences,
+                session: crate::plugin_security::Session::new(),
             })
         })();
         match loaded {
@@ -489,6 +547,7 @@ impl SearchProvider for PluginSearch {
                                     command: command.id.clone(),
                                     query: String::new(),
                                     view_id: Some(id.clone()),
+                                    lock_session: false,
                                 }),
                                 None => {
                                     ResultAction::CompletePluginCommand(command.keyword.clone())
@@ -525,6 +584,7 @@ impl PluginSearch {
                     command: command.id.clone(),
                     query: argument.trim().into(),
                     view_id: None,
+                    lock_session: false,
                 });
             }
         }
@@ -538,9 +598,10 @@ pub struct PluginQuery {
     command: String,
     query: String,
     view_id: Option<String>,
+    lock_session: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Request<'a> {
     api_version: u32,
     #[serde(rename = "type")]
@@ -554,12 +615,25 @@ struct Request<'a> {
     view_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     values: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<crate::plugin_security::Secret>,
+    #[serde(skip)]
+    security_epoch: u64,
+    #[serde(skip)]
+    security_generation: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
     items: Vec<Item>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ItemKind {
+    Action,
+    Password,
 }
 
 #[derive(Clone, Deserialize)]
@@ -570,15 +644,22 @@ pub struct Item {
     #[serde(default)]
     subtitle: String,
     action: Action,
+    #[serde(default)]
+    pub actions: Vec<Item>,
+    #[serde(default)]
+    kind: Option<ItemKind>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Copy { text: String },
+    SecureCopy { action_id: String },
+    RevealSecret { action_id: String },
     OpenUrl { url: String },
     Run { action_id: String },
     View { view_id: String },
+    LockSession { view_id: String },
 }
 
 #[derive(Clone, Deserialize)]
@@ -595,10 +676,21 @@ pub struct ChatMessage {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Screen {
     Search {
         title: String,
+        expires_at: Option<u64>,
+        expiry_view_id: Option<String>,
+        #[serde(default)]
+        reset_navigation: bool,
         query: String,
         placeholder: String,
         fields: Vec<crate::plugin_form::Field>,
@@ -626,18 +718,49 @@ pub enum Screen {
     },
     Detail {
         title: String,
+        #[serde(default)]
+        reset_navigation: bool,
+        expires_at: Option<u64>,
+        expiry_view_id: Option<String>,
         markdown: String,
+        #[serde(default)]
+        fields: Vec<DetailField>,
         #[serde(default)]
         actions: Vec<Item>,
     },
     Form {
         title: String,
+        message: Option<String>,
+        expires_at: Option<u64>,
+        expiry_view_id: Option<String>,
+        #[serde(default)]
+        reset_navigation: bool,
         fields: Vec<crate::plugin_form::Field>,
         action_id: String,
         submit_label: String,
     },
 }
 impl Screen {
+    pub fn expiration(&self) -> Option<(u64, &str)> {
+        match self {
+            Self::Search {
+                expires_at: Some(at),
+                expiry_view_id: Some(route),
+                ..
+            }
+            | Self::Detail {
+                expires_at: Some(at),
+                expiry_view_id: Some(route),
+                ..
+            }
+            | Self::Form {
+                expires_at: Some(at),
+                expiry_view_id: Some(route),
+                ..
+            } => Some((*at, route)),
+            _ => None,
+        }
+    }
     pub fn title(&self) -> &str {
         match self {
             Self::List { title, .. }
@@ -650,6 +773,21 @@ impl Screen {
 }
 
 impl PluginQuery {
+    pub fn auth_info(&self) -> Option<crate::plugin_security::AuthInfo> {
+        self.plugin.session.auth_info()
+    }
+    pub fn answer_auth(&self, id: u64, value: String) -> Result<(), String> {
+        self.plugin.session.answer_auth(id, value)
+    }
+    pub fn locks_session(&self) -> bool {
+        self.lock_session
+    }
+    pub fn is_sensitive(&self) -> bool {
+        self.plugin.manifest.volatile_session
+    }
+    pub fn invalidate_session(&self) {
+        self.plugin.session.invalidate();
+    }
     pub fn with_query(mut self, query: String) -> Self {
         self.query = query;
         self
@@ -664,12 +802,21 @@ impl PluginQuery {
     fn runtime_preferences(
         &self,
         store: &impl crate::plugin_secrets::SecretStore,
+        include_unlock_secrets: bool,
     ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
         let mut values = self.plugin.preferences.clone();
         for field in &self.plugin.manifest.preferences {
+            if field.unlock_only && !include_unlock_secrets {
+                values.remove(&field.id);
+                continue;
+            }
             if matches!(field.kind, crate::plugin_form::FieldType::Secret) {
                 let value = store
-                    .read(&self.plugin.manifest.id, &self.plugin.directory, &field.id)?
+                    .read(
+                        &self.plugin.manifest.id,
+                        &self.plugin.directory,
+                        &crate::plugin_secrets::storage_key(field, &values),
+                    )?
                     .unwrap_or_default();
                 if field.required && value.is_empty() {
                     return Err(format!(
@@ -688,18 +835,89 @@ impl PluginQuery {
         action_id: Option<&'a str>,
         values: Option<&'a serde_json::Map<String, serde_json::Value>>,
     ) -> Result<Request<'a>, String> {
+        let security_epoch = crate::plugin_security::epoch();
+        let security_generation = self.plugin.session.generation();
+        if self.is_sensitive()
+            && (!crate::plugin_security::available() || crate::plugin_security::locked())
+        {
+            return Err("Secure vault requests are unavailable while the system is locked or security initialization is incomplete.".into());
+        }
         Ok(Request {
             api_version: API_VERSION,
             kind,
             command: &self.command,
             query: &self.query,
             action_id,
-            preferences: self.runtime_preferences(&crate::plugin_secrets::Keychain)?,
+            preferences: self.runtime_preferences(
+                &crate::plugin_secrets::Keychain,
+                kind == "submit" && action_id == Some("unlock"),
+            )?,
             view_id: self.view_id.as_deref(),
             values,
+            session: None,
+            security_epoch,
+            security_generation,
         })
     }
+    fn read_only(&self, kind: &str, action: Option<&str>) -> bool {
+        kind == "secure_copy"
+            || (kind == "view"
+                && self.view_id.as_ref().is_some_and(|route| {
+                    self.plugin.manifest.read_only_views.iter().any(|pattern| {
+                        if pattern.ends_with(':') {
+                            route.starts_with(pattern)
+                        } else {
+                            route == pattern
+                        }
+                    })
+                }))
+            || (kind == "submit"
+                && action.is_some_and(|action| {
+                    action != "unlock"
+                        && self
+                            .plugin
+                            .manifest
+                            .read_only_actions
+                            .iter()
+                            .any(|name| name == action)
+                }))
+    }
     pub fn screen(
+        &self,
+        submit: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
+        cancel: &AtomicBool,
+    ) -> Result<Screen, String> {
+        // Missing local setup is not a rejected plugin response. Report it
+        // without invoking the plugin or retrieving credentials from Keychain.
+        if self.is_sensitive()
+            && crate::plugin_form::values(
+                &self.plugin.manifest.preferences,
+                &self.plugin.preferences,
+                true,
+            )
+            .is_err()
+        {
+            self.invalidate_session();
+            return Err(format!(
+                "Open Settings → Plugins → {} → Configure and complete the required login settings.",
+                self.plugin.manifest.name
+            ));
+        }
+        let result = self.screen_inner(submit, cancel);
+        if self.is_sensitive()
+            && result.is_err()
+            && !(cancel.load(Ordering::SeqCst)
+                && self.read_only(
+                    if submit.is_some() { "submit" } else { "view" },
+                    submit.map(|s| s.0),
+                ))
+        {
+            self.invalidate_session();
+            return Err("Secure plugin response rejected; the vault is locked.".into());
+        }
+        result
+    }
+    fn screen_inner(
         &self,
         submit: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
         cancel: &AtomicBool,
@@ -774,8 +992,18 @@ impl PluginQuery {
                 self.results(items.clone())?;
             }
             Screen::Detail {
-                markdown, actions, ..
+                markdown,
+                actions,
+                fields,
+                ..
             } => {
+                if fields.len() > 16
+                    || fields
+                        .iter()
+                        .any(|field| !required_text(&field.label, 100) || field.value.len() > 8192)
+                {
+                    return Err("Invalid detail fields.".into());
+                }
                 self.results(actions.clone())?;
                 if markdown.len() > 256 * 1024 {
                     return Err("Detail exceeds 256 KiB.".into());
@@ -785,8 +1013,12 @@ impl PluginQuery {
                 fields,
                 action_id,
                 submit_label,
+                message,
                 ..
             } => {
+                if message.as_ref().is_some_and(|m| m.len() > 1000) {
+                    return Err("Form message exceeds limit.".into());
+                }
                 crate::plugin_form::validate_fields(fields)?;
                 if fields
                     .iter()
@@ -799,6 +1031,11 @@ impl PluginQuery {
                 if !required_text(action_id, 200) || !required_text(submit_label, 100) {
                     return Err("Form needs action_id and submit_label.".into());
                 }
+            }
+        }
+        if let Some((_, route)) = screen.expiration() {
+            if !required_text(route, 200) {
+                return Err("Invalid expiry route.".into());
             }
         }
         Ok(screen)
@@ -820,6 +1057,17 @@ impl PluginQuery {
         self.results(response.items)
     }
 
+    pub fn item_actions(&self, screen: &Screen) -> Vec<Vec<SearchResult>> {
+        let items = match screen {
+            Screen::List { items, .. } | Screen::Search { items, .. } => items,
+            _ => return Vec::new(),
+        };
+        items
+            .iter()
+            .map(|item| self.results(item.actions.clone()).unwrap_or_default())
+            .collect()
+    }
+
     pub fn results(&self, items: Vec<Item>) -> Result<Vec<SearchResult>, String> {
         if items.len() > MAX_ITEMS {
             return Err("Plugin returned more than 50 items.".into());
@@ -834,13 +1082,68 @@ impl PluginQuery {
             {
                 return Err("Plugin items need unique ids, titles, and short subtitles.".into());
             }
+            if item.actions.iter().any(|action| !action.actions.is_empty()) {
+                return Err("Nested item action menus are not supported.".into());
+            }
+            self.results(item.actions)?;
             let action = match item.action {
-                Action::View { view_id } => {
+                action @ (Action::SecureCopy { .. } | Action::RevealSecret { .. }) => {
+                    let reveal = matches!(action, Action::RevealSecret { .. });
+                    let (Action::SecureCopy { action_id } | Action::RevealSecret { action_id }) =
+                        action
+                    else {
+                        unreachable!()
+                    };
+                    if !required_text(&action_id, 200) {
+                        return Err("Invalid secure copy action.".into());
+                    }
+                    let invocation = self.clone();
+                    let fetch: Arc<
+                        dyn Fn() -> Result<crate::plugin_security::GrantedSecret, String>
+                            + Send
+                            + Sync,
+                    > = Arc::new(move || {
+                        let epoch = crate::plugin_security::epoch();
+                        let request = invocation.request("secure_copy", Some(&action_id), None)?;
+                        let bytes =
+                            run_process(&invocation.plugin, &request, &AtomicBool::new(false))?;
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Secret {
+                            text: String,
+                        }
+                        let secret: Secret = serde_json::from_slice(&bytes)
+                            .map_err(|_| "Invalid secure copy response.")?;
+                        if secret.text.len() > 16384 {
+                            return Err("Secret exceeds clipboard limit.".into());
+                        }
+                        if invocation.is_sensitive() {
+                            invocation.plugin.session.grant(secret.text, epoch)
+                        } else {
+                            Ok(crate::plugin_security::GrantedSecret::transient(
+                                secret.text,
+                                epoch,
+                            ))
+                        }
+                    });
+                    if reveal {
+                        ResultAction::RevealSecret(fetch)
+                    } else {
+                        ResultAction::SecureCopy(fetch)
+                    }
+                }
+                action @ (Action::View { .. } | Action::LockSession { .. }) => {
+                    let lock = matches!(action, Action::LockSession { .. });
+                    let (Action::View { view_id } | Action::LockSession { view_id }) = action
+                    else {
+                        unreachable!()
+                    };
                     if !required_text(&view_id, 200) {
                         return Err("Invalid view_id.".into());
                     }
                     let mut query = self.clone();
                     query.view_id = Some(view_id);
+                    query.lock_session = lock;
                     ResultAction::OpenPluginView(query)
                 }
                 Action::Copy { text } => ResultAction::Copy(text),
@@ -868,15 +1171,25 @@ impl PluginQuery {
                     }))
                 }
             };
-            results.push(
-                result(
-                    item.title,
-                    format!("{} · {}", self.plugin.manifest.name, item.subtitle),
-                    450,
-                    action,
-                )
-                .with_usage_id(command_usage_id(&self.plugin.manifest.id, &self.command)),
-            );
+            let mut entry = result(
+                item.title,
+                format!("{} · {}", self.plugin.manifest.name, item.subtitle),
+                450,
+                action,
+            )
+            .with_usage_id(command_usage_id(&self.plugin.manifest.id, &self.command));
+            match item.kind {
+                Some(ItemKind::Action) => {
+                    entry.kind = "Action";
+                    entry.symbol = Symbol::Terminal;
+                }
+                Some(ItemKind::Password) => {
+                    entry.kind = "Password";
+                    entry.symbol = Symbol::Lock;
+                }
+                None => {}
+            }
+            results.push(entry);
         }
         Ok(results)
     }
@@ -959,12 +1272,133 @@ fn drain(reader: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> Result<bo
     Ok(false)
 }
 
+fn read_only_request(plugin: &Plugin, request: &Request<'_>) -> bool {
+    request.kind == "secure_copy"
+        || (request.kind == "view"
+            && request.view_id.is_some_and(|route| {
+                plugin.manifest.read_only_views.iter().any(|pattern| {
+                    if pattern.ends_with(':') {
+                        route.starts_with(pattern)
+                    } else {
+                        route == pattern
+                    }
+                })
+            }))
+        || (request.kind == "submit"
+            && request.action_id.is_some_and(|action| {
+                action != "unlock"
+                    && plugin
+                        .manifest
+                        .read_only_actions
+                        .iter()
+                        .any(|name| name == action)
+            }))
+}
+
 fn run_process(
     plugin: &Plugin,
     request: &Request<'_>,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    run_process_inner(plugin, request, cancel).map_err(|mut error| {
+    let operation = || {
+        if !plugin.manifest.volatile_session {
+            return run_process_inner(plugin, request, cancel, None);
+        }
+        if !crate::plugin_security::available() || crate::plugin_security::locked() {
+            return Err("Secure sessions are unavailable while the system is locked.".into());
+        }
+        // Launcher discovery must not consume or revoke an unlocked vault.
+        // It receives no session snapshot and cannot create a session.
+        if request.kind == "query" {
+            let mut discovery = request.clone();
+            discovery.session = None;
+            let bytes = run_process_inner(plugin, &discovery, cancel, None)?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct DiscoveryEnvelope {
+                response: serde_json::Value,
+                session: Option<crate::plugin_security::Update>,
+            }
+            let envelope: DiscoveryEnvelope = serde_json::from_slice(&bytes)
+                .map_err(|_| "Invalid secure plugin discovery response.")?;
+            if envelope.session.is_some() {
+                return Err("Discovery cannot create a vault session.".into());
+            }
+            return serde_json::to_vec(&envelope.response)
+                .map_err(|_| "Invalid discovery payload.".into());
+        }
+        let mut state = plugin
+            .session
+            .state
+            .lock()
+            .map_err(|_| "Session unavailable.")?;
+        let generation = plugin.session.generation();
+        let epoch = crate::plugin_security::epoch();
+        if generation != request.security_generation
+            || epoch != request.security_epoch
+            || crate::plugin_security::locked()
+        {
+            return Err("A queued vault request was invalidated.".into());
+        }
+        let started = Instant::now();
+        let mut effective = request.clone();
+        effective.session = plugin.session.read(&mut state);
+        let is_unlock = request.kind == "submit" && request.action_id == Some("unlock");
+        let prior_deadline = crate::plugin_security::Session::deadline(&state);
+        // Consume the snapshot before calling untrusted code; errors cannot
+        // resurrect an earlier session. Only a validated response restores it.
+        if !read_only_request(plugin, request) {
+            *state = None;
+        }
+        if is_unlock {
+            effective.session = None;
+        }
+        let bytes = zeroize::Zeroizing::new(run_process_inner(
+            plugin,
+            &effective,
+            cancel,
+            Some((generation, epoch, prior_deadline, is_unlock)),
+        )?);
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            response: serde_json::Value,
+            session: Option<crate::plugin_security::Update>,
+        }
+        let envelope: Envelope =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid secure plugin response.")?;
+        if plugin.session.generation() != generation
+            || crate::plugin_security::epoch() != epoch
+            || crate::plugin_security::locked()
+            || cancel.load(Ordering::SeqCst)
+        {
+            return Err("Session invalidated.".into());
+        }
+        let response =
+            serde_json::to_vec(&envelope.response).map_err(|_| "Invalid secure plugin payload.")?;
+        if response.len() > MAX_OUTPUT {
+            return Err("Secure plugin response exceeds limit.".into());
+        }
+        plugin.session.commit(
+            &mut state,
+            envelope.session,
+            prior_deadline,
+            is_unlock,
+            started,
+            generation,
+            epoch,
+        )?;
+        Ok(response)
+    };
+    operation().map_err(|mut error| {
+        if plugin.manifest.volatile_session {
+            if request.kind != "query"
+                && !(cancel.load(Ordering::SeqCst) && read_only_request(plugin, request))
+            {
+                plugin.session.invalidate();
+            }
+            return "Secure plugin request failed; the vault session has been locked.".into();
+        }
         for field in &plugin.manifest.preferences {
             if matches!(field.kind, crate::plugin_form::FieldType::Secret) {
                 if let Some(secret) = request
@@ -977,6 +1411,9 @@ fn run_process(
                 }
             }
         }
+        if request.values.is_some() {
+            return "Plugin request failed. Check your input and connection.".into();
+        }
         error
     })
 }
@@ -985,11 +1422,13 @@ fn run_process_inner(
     plugin: &Plugin,
     request: &Request<'_>,
     cancel: &AtomicBool,
+    security: Option<(u64, u64, Option<Instant>, bool)>,
 ) -> Result<Vec<u8>, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Plugin query cancelled.".into());
     }
-    let mut input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    let mut input =
+        zeroize::Zeroizing::new(serde_json::to_vec(request).map_err(|e| e.to_string())?);
     input.push(b'\n');
     let program = &plugin.manifest.entrypoint[0];
     let executable = if Path::new(program).is_relative() && program.contains('/') {
@@ -997,7 +1436,22 @@ fn run_process_inner(
     } else {
         PathBuf::from(program)
     };
+    // This guard outlives Process: kill the process group before removing its
+    // private scratch files, including on cancellation and timeouts.
+    let encrypted = plugin.manifest.volatile_session
+        && (request.session.is_some()
+            || (request.kind == "submit" && request.action_id == Some("unlock")));
+    let mut scratch = crate::plugin_scratch::Lease::new(
+        plugin.session.clone(),
+        encrypted,
+        plugin.manifest.reuse_encrypted_scratch,
+    )?;
     let mut command = Command::new(executable);
+    command.env("TURAN_PLUGIN_TEMP_DIR", scratch.path());
+    command.env(
+        "TURAN_PLUGIN_ENCRYPTED_TEMP",
+        if encrypted { "1" } else { "0" },
+    );
     if plugin.directory.join(".turan-install.json").is_file() {
         command.env(
             "TURAN_PLUGIN_DATA_DIR",
@@ -1037,11 +1491,29 @@ fn run_process_inner(
     nonblocking(stdin.as_ref().ok_or("Missing plugin stdin.")?)?;
     nonblocking(&stdout)?;
     nonblocking(&stderr)?;
+    let interactive = plugin.manifest.interactive_auth
+        && request.kind == "submit"
+        && request.action_id == Some("unlock");
+    let _auth_cleanup =
+        interactive.then(|| crate::plugin_security::AuthCleanup(plugin.session.clone()));
+    let mut auth_reply: Option<std::sync::mpsc::Receiver<crate::plugin_security::Secret>> = None;
     let mut written = 0;
-    let mut output = Vec::new();
-    let mut errors = Vec::new();
+    let mut output = zeroize::Zeroizing::new(Vec::new());
+    let mut errors = zeroize::Zeroizing::new(Vec::new());
     let deadline = Instant::now() + Duration::from_millis(plugin.manifest.timeout_ms);
     loop {
+        if !scratch.healthy() {
+            return Err("Secure scratch guardian exited. Vault request cancelled.".into());
+        }
+        if let Some((generation, epoch, deadline, is_unlock)) = security {
+            if plugin.session.generation() != generation
+                || crate::plugin_security::epoch() != epoch
+                || crate::plugin_security::locked()
+                || (!is_unlock && deadline.is_some_and(|deadline| Instant::now() >= deadline))
+            {
+                return Err("Vault session invalidated.".into());
+            }
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err("Plugin query cancelled.".into());
         }
@@ -1052,18 +1524,70 @@ fn run_process_inner(
             ));
         }
         if let Some(pipe) = &mut stdin {
-            match pipe.write(&input[written..]) {
-                Ok(count) => written += count,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("Couldn't send plugin request: {error}")),
+            if written < input.len() {
+                match pipe.write(&input[written..]) {
+                    Ok(count) => written += count,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(format!("Couldn't send plugin request: {error}")),
+                }
             }
-            if written == input.len() {
+            if written == input.len() && !interactive {
                 stdin.take();
             }
         }
-        let output_done = drain(&mut stdout, &mut output, MAX_OUTPUT)?;
+        let output_done = drain(
+            &mut stdout,
+            &mut output,
+            if plugin.manifest.volatile_session {
+                16 * 1024 * 1024
+            } else {
+                MAX_OUTPUT
+            },
+        )?;
+        if interactive {
+            if let Some(end) = output.iter().position(|b| *b == b'\n') {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Challenge {
+                    turan_auth_challenge: crate::plugin_security::AuthKind,
+                }
+                if let Ok(challenge) = serde_json::from_slice::<Challenge>(&output[..end]) {
+                    if auth_reply.is_some() || end > 1024 {
+                        return Err("Invalid authentication challenge stream.".into());
+                    }
+                    let Some((generation, epoch, _, _)) = security else {
+                        return Err("Missing authentication security context.".into());
+                    };
+                    auth_reply = Some(plugin.session.begin_auth(
+                        challenge.turan_auth_challenge,
+                        generation,
+                        epoch,
+                    )?);
+                    output.drain(..=end);
+                }
+            }
+            if let Some(reply) = &auth_reply {
+                match reply.try_recv() {
+                    Ok(code) => {
+                        use zeroize::Zeroize;
+                        input.zeroize();
+                        input.extend_from_slice(
+                            &serde_json::to_vec(&serde_json::json!({"code":code}))
+                                .map_err(|_| "Invalid verification input.")?,
+                        );
+                        input.push(b'\n');
+                        written = 0;
+                        auth_reply = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err("Authentication cancelled.".into());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
         let errors_done = drain(&mut stderr, &mut errors, MAX_STDERR)?;
         if let Some(status) = process.0.try_wait().map_err(|e| e.to_string())? {
             if !status.success() {
@@ -1074,7 +1598,7 @@ fn run_process_inner(
                 ));
             }
             if output_done && errors_done {
-                return Ok(output);
+                return Ok(output.to_vec());
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1082,7 +1606,7 @@ fn run_process_inner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
@@ -1104,7 +1628,7 @@ mod tests {
         directory
     }
 
-    fn fixture(script: &str, response: serde_json::Value) -> (TempDir, PluginQuery) {
+    pub(crate) fn fixture(script: &str, response: serde_json::Value) -> (TempDir, PluginQuery) {
         let root = tempdir().unwrap();
         let directory = install(root.path(), "fixture", manifest("fixture", "fixture"));
         fs::write(directory.join("plugin.sh"), script).unwrap();
@@ -1122,6 +1646,7 @@ mod tests {
                 command: "search".into(),
                 query: "Ada ; $(ignored)\n你好".into(),
                 view_id: None,
+                lock_session: false,
             },
         )
     }
@@ -1517,7 +2042,7 @@ mod tests {
         assert!(!plugins.entries()[0].preferences.contains_key("api_key"));
         let query = plugins.provider().query("secret-plugin hello").unwrap();
         assert_eq!(
-            query.runtime_preferences(&store).unwrap()["api_key"],
+            query.runtime_preferences(&store, true).unwrap()["api_key"],
             json!("fake-secret-123")
         );
         assert!(
@@ -1559,7 +2084,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(query.runtime_preferences(&store).is_err());
+        assert!(query.runtime_preferences(&store, true).is_err());
     }
 
     #[test]
@@ -1619,6 +2144,9 @@ mod tests {
             action_id: None,
             view_id: None,
             values: None,
+            session: None,
+            security_epoch: 0,
+            security_generation: 0,
             preferences: serde_json::from_value(json!({"api_key":"fake-redacted-secret"})).unwrap(),
         };
         let error = run_process(&query.plugin, &request, &AtomicBool::new(false))
@@ -1809,5 +2337,567 @@ mod tests {
                 .is_none()
         );
         assert!(!query.plugin.directory.join("executed").exists());
+    }
+    #[test]
+    fn item_menus_validate_every_secondary_action() {
+        let (_root, query) = fixture("cat > /dev/null\ncat response.json\n", json!({}));
+        let good = json!({"id":"login","title":"Login","action":{"type":"view","view_id":"login"},"actions":[{"id":"copy","title":"Copy password","action":{"type":"secure_copy","action_id":"password:login"}}]});
+        assert!(
+            query
+                .results(serde_json::from_value(json!([good.clone()])).unwrap())
+                .is_ok()
+        );
+        let mut bad = good.clone();
+        bad["actions"][0]["action"] = json!({"type":"open_url","url":"file:///private/secret"});
+        assert!(
+            query
+                .results(serde_json::from_value(json!([bad])).unwrap())
+                .is_err()
+        );
+        let mut nested = good;
+        nested["actions"][0]["actions"] =
+            json!([{"id":"nested","title":"Nested","action":{"type":"copy","text":"x"}}]);
+        assert!(
+            query
+                .results(serde_json::from_value(json!([nested])).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn transient_password_fields_are_forms_only_and_cannot_embed_secrets() {
+        let mut definition = manifest("password-test", "password-test");
+        definition["preferences"] = json!([{"id":"password","label":"Password","type":"password"}]);
+        assert!(validate_manifest(&serde_json::from_value(definition).unwrap()).is_err());
+        let response = json!({"type":"form","title":"Unlock","reset_navigation":true,"action_id":"unlock","submit_label":"Unlock","fields":[{"id":"password","label":"Password","type":"password","required":true}]});
+        let (_root, query) = fixture("cat > /dev/null\ncat response.json\n", response.clone());
+        assert!(query.screen(None, &AtomicBool::new(false)).is_ok());
+        let mut invalid = response;
+        invalid["fields"][0]["default"] = json!("never-prefill-this");
+        fs::write(
+            query.plugin.directory.join("response.json"),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        assert!(query.screen(None, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn form_failure_does_not_echo_submitted_passwords() {
+        let (_root, query) = fixture("cat >&2\nexit 1\n", json!({}));
+        let values = serde_json::from_value(json!({"password":"fake-master-secret"})).unwrap();
+        let request = query
+            .request("submit", Some("unlock"), Some(&values))
+            .unwrap();
+        let error = run_process(&query.plugin, &request, &AtomicBool::new(false)).unwrap_err();
+        assert!(!error.contains("fake-master-secret"));
+    }
+
+    #[test]
+    fn secure_copy_fetches_only_on_activation() {
+        let (_root, query) = fixture(
+            "cat > /dev/null\ncat response.json\n",
+            json!({"text":"fake-secret"}),
+        );
+        let mut results = query.results(serde_json::from_value(json!([{"id":"copy","title":"Copy Password","action":{"type":"secure_copy","action_id":"password:login"}}])).unwrap()).unwrap();
+        assert_eq!(results[0].title, "Copy Password");
+        let ResultAction::SecureCopy(fetch) = results.remove(0).action else {
+            panic!("expected secure copy");
+        };
+        assert_eq!(fetch().unwrap().text.0, "fake-secret");
+    }
+    #[test]
+    fn host_removes_private_scratch_after_success_failure_and_timeout() {
+        for ending in ["cat response.json", "exit 1", "sleep 5"] {
+            let script = format!(
+                "cat > /dev/null\nprintf '%s' \"$TURAN_PLUGIN_TEMP_DIR\" > scratch-path\ntouch \"$TURAN_PLUGIN_TEMP_DIR/token\"\n{ending}\n"
+            );
+            let (_root, mut query) = fixture(&script, json!({"items":[]}));
+            query.plugin.manifest.timeout_ms = 200;
+            let _ = query.execute(&AtomicBool::new(false));
+            let scratch = fs::read_to_string(query.plugin.directory.join("scratch-path")).unwrap();
+            assert!(!scratch.is_empty());
+            assert!(!Path::new(&scratch).exists());
+        }
+    }
+    #[test]
+    fn scoped_credentials_require_reentry_and_do_not_follow_server_or_account_changes() {
+        use crate::plugin_secrets::{MemoryStore, SecretStore, storage_key};
+        let root = tempdir().unwrap();
+        let mut definition = manifest("scoped", "scoped");
+        definition["preferences"] = json!([
+            {"id":"server","label":"Server","type":"text","default":"https://a.example","required":true},
+            {"id":"account","label":"Account","type":"text","default":"alice","required":true},
+            {"id":"key","label":"API key","type":"secret","secret_scope":["server","account"],"required":true}
+        ]);
+        let directory = install(root.path(), "scoped", definition)
+            .canonicalize()
+            .unwrap();
+        let mut plugins = Plugins {
+            root: root.path().into(),
+            database: open_database(&root.path().join("settings.sqlite3")),
+            search: PluginSearch::default(),
+        };
+        plugins.reload();
+        let store = MemoryStore(Default::default());
+        let initial = serde_json::from_value(
+            json!({"server":"https://a.example","account":"alice","key":"synthetic-A"}),
+        )
+        .unwrap();
+        plugins
+            .save_preferences_using("scoped", &initial, &store)
+            .unwrap();
+        let original = plugins.entries().remove(0);
+        let field = original
+            .manifest
+            .preferences
+            .iter()
+            .find(|f| f.id == "key")
+            .unwrap();
+        let old_key = storage_key(field, &original.preferences);
+        let changed = serde_json::from_value(
+            json!({"server":"https://b.example","account":"alice","key":""}),
+        )
+        .unwrap();
+        assert!(
+            plugins
+                .save_preferences_using("scoped", &changed, &store)
+                .is_err()
+        );
+        assert_eq!(
+            plugins.entries()[0].preferences["server"],
+            "https://a.example"
+        );
+        let changed = serde_json::from_value(
+            json!({"server":"https://b.example","account":"alice","key":"synthetic-B"}),
+        )
+        .unwrap();
+        plugins
+            .save_preferences_using("scoped", &changed, &store)
+            .unwrap();
+        assert!(
+            store
+                .read("scoped", &directory, &old_key)
+                .unwrap()
+                .is_none()
+        );
+        let changed =
+            serde_json::from_value(json!({"server":"https://b.example","account":"bob","key":""}))
+                .unwrap();
+        assert!(
+            plugins
+                .save_preferences_using("scoped", &changed, &store)
+                .is_err()
+        );
+        // Editing the ordinary stored server string cannot expose the old key.
+        let mut plugin = plugins.entries().remove(0);
+        plugin
+            .preferences
+            .insert("server".into(), json!("https://c.example"));
+        let query = PluginQuery {
+            plugin,
+            command: "search".into(),
+            query: String::new(),
+            view_id: None,
+            lock_session: false,
+        };
+        assert!(query.runtime_preferences(&store, true).is_err());
+    }
+    #[test]
+    fn legacy_unscoped_key_is_never_reused_for_a_scoped_secret() {
+        use crate::plugin_secrets::{MemoryStore, SecretStore};
+        let (_root, mut query) = fixture("", json!({}));
+        query.plugin.manifest.preferences = serde_json::from_value(json!([
+            {"id":"server","label":"Server","type":"text","default":"https://a.example"},
+            {"id":"key","label":"Key","type":"secret","required":true,"secret_scope":["server"]}
+        ]))
+        .unwrap();
+        query.plugin.preferences =
+            serde_json::from_value(json!({"server":"https://a.example"})).unwrap();
+        let store = MemoryStore(Default::default());
+        store
+            .write(
+                "fixture",
+                &query.plugin.directory,
+                "key",
+                Some("legacy-synthetic-secret"),
+            )
+            .unwrap();
+        assert!(query.runtime_preferences(&store, true).is_err());
+    }
+    #[test]
+    fn lock_action_is_distinct_from_ordinary_navigation() {
+        let (_root, query) = fixture("", json!({}));
+        let results = query.results(serde_json::from_value(json!([{"id":"lock","title":"Lock","action":{"type":"lock_session","view_id":"lock"}}])).unwrap()).unwrap();
+        let ResultAction::OpenPluginView(query) = &results[0].action else {
+            panic!("expected navigation");
+        };
+        assert!(query.locks_session());
+    }
+    fn install_native_bitwarden_fixture(query: &mut PluginQuery, source: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["turan-bitwarden", "synthetic-bw"] {
+            let destination = query.plugin.directory.join(name);
+            fs::copy(source.join("target/debug").join(name), &destination)
+                .expect("build the Rust Bitwarden plugin with --features synthetic-fixtures first");
+            fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        query.plugin.manifest.entrypoint = vec!["./turan-bitwarden".into()];
+    }
+    #[test]
+    #[ignore = "Native plugin fixture; requires TURAN_BITWARDEN_TEST_DIR"]
+    fn native_bitwarden_missing_cli_returns_setup_screen() {
+        crate::plugin_security::install();
+        crate::plugin_security::migration_complete();
+        let source = PathBuf::from(
+            std::env::var_os("TURAN_BITWARDEN_TEST_DIR").expect("set TURAN_BITWARDEN_TEST_DIR"),
+        );
+        let (_root, mut query) = fixture("", json!({}));
+        install_native_bitwarden_fixture(&mut query, &source);
+        query.plugin.manifest.volatile_session = true;
+        query.view_id = Some("vault".into());
+        query.plugin.preferences = serde_json::from_value(json!({"bw_path":query.plugin.directory.join("not-installed-bw"),"timeout_minutes":60.0})).unwrap();
+        let Screen::Detail {
+            title,
+            markdown,
+            actions,
+            reset_navigation,
+            ..
+        } = query.screen(None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("Expected a dependency setup screen");
+        };
+        assert_eq!(title, "Install Bitwarden CLI");
+        assert!(markdown.contains("Turan Settings"));
+        assert!(reset_navigation);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(query.results(actions).unwrap()[1].title, "Check Again");
+        assert!(query.plugin.session.state.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "Requires macOS encrypted scratch and TURAN_BITWARDEN_TEST_DIR; synthetic account only"]
+    fn secure_bitwarden_protocol_round_trip() {
+        crate::plugin_security::install();
+        crate::plugin_security::migration_complete();
+        let source = PathBuf::from(
+            std::env::var_os("TURAN_BITWARDEN_TEST_DIR")
+                .expect("set TURAN_BITWARDEN_TEST_DIR to the Bitwarden plugin source folder"),
+        );
+        let (_root, mut query) = fixture("", json!({}));
+        install_native_bitwarden_fixture(&mut query, &source);
+        query.plugin.manifest.volatile_session = true;
+        query.plugin.manifest.timeout_ms = 120000;
+        let server = query.plugin.directory.join("synthetic-server.json");
+        let id = "12345678-1234-1234-1234-123456789012";
+        fs::write(&server, serde_json::to_vec(&json!({id:{"id":id,"type":1,"name":"Synthetic Login","revisionDate":"rev1","login":{"username":"synthetic-user","password":"SYNTHETIC_VAULT_PASSWORD","uris":[]},"notes":"preserve-note"}})).unwrap()).unwrap();
+        let fake_cli = query.plugin.directory.join("synthetic-api-cli");
+        fs::copy(query.plugin.directory.join("synthetic-bw"), &fake_cli).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
+        query.plugin.preferences = serde_json::from_value(json!({"bw_path":fake_cli,"server_url":"https://vault.example","client_id":"user.synthetic","client_secret":"SYNTHETIC_API_KEY","timeout_minutes":5.0})).unwrap();
+        query.view_id = Some("vault".into());
+        query.plugin.manifest.read_only_views = vec!["vault".into(), "item:".into()];
+        query.plugin.manifest.read_only_actions = vec!["search".into()];
+        query.plugin.manifest.reuse_encrypted_scratch = true;
+        let unlock =
+            serde_json::from_value(json!({"password":"SYNTHETIC_MASTER_PASSWORD"})).unwrap();
+        let screen = query
+            .screen(Some(("unlock", &unlock)), &AtomicBool::new(false))
+            .unwrap();
+        assert!(matches!(screen, Screen::Search { .. }));
+        let state = query.plugin.session.state.lock().unwrap();
+        let private = &state.as_ref().unwrap().data.0;
+        assert!(private.contains("SYNTHETIC_AUTH_TOKEN"));
+        assert!(!private.contains("SYNTHETIC_MASTER_PASSWORD"));
+        assert!(!private.contains("SYNTHETIC_API_KEY"));
+        drop(state);
+        let generation = query.plugin.session.generation();
+        assert!(!query.execute(&AtomicBool::new(false)).unwrap().is_empty());
+        assert_eq!(query.plugin.session.generation(), generation);
+        assert!(query.plugin.session.state.lock().unwrap().is_some());
+        // Cancelling launcher discovery must also leave the vault unlocked.
+        assert!(query.execute(&AtomicBool::new(true)).is_err());
+        assert_eq!(query.plugin.session.generation(), generation);
+        assert!(query.plugin.session.state.lock().unwrap().is_some());
+        let mount = query
+            .plugin
+            .session
+            .scratch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .2
+            .path()
+            .to_owned();
+        assert!(query.screen(None, &AtomicBool::new(true)).is_err());
+        assert_eq!(query.plugin.session.generation(), generation);
+        assert!(query.plugin.session.state.lock().unwrap().is_some());
+        // Reproduce closing a window after the read has actually started.
+        let delay_file = query.plugin.directory.join("read-delay");
+        let started_file = query.plugin.directory.join("read-started");
+        fs::write(&delay_file, "delay").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancelled.clone();
+        let worker_query = query.clone();
+        let worker = std::thread::spawn(move || worker_query.screen(None, &worker_cancel));
+        let wait_until = Instant::now() + Duration::from_secs(10);
+        while !started_file.exists() && Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_file.exists());
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(worker.join().unwrap().is_err());
+        fs::remove_file(&delay_file).unwrap();
+        assert_eq!(query.plugin.session.generation(), generation);
+        assert!(query.plugin.session.state.lock().unwrap().is_some());
+        let detail_query = query.clone().with_view_id(format!("item:{id}"));
+        let Screen::Detail {
+            markdown, actions, ..
+        } = detail_query.screen(None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("expected detail");
+        };
+        assert!(!markdown.contains("SYNTHETIC_VAULT_PASSWORD"));
+        let results = detail_query.results(actions).unwrap();
+        let ResultAction::SecureCopy(fetch) = &results[0].action else {
+            panic!("expected secure fetch");
+        };
+        let copy_started = Instant::now();
+        let grant = fetch().unwrap();
+        eprintln!(
+            "Synthetic secure copy: {} ms",
+            copy_started.elapsed().as_millis()
+        );
+        assert_eq!(grant.text.0, "SYNTHETIC_VAULT_PASSWORD");
+        assert!(grant.valid());
+        assert_eq!(
+            query
+                .plugin
+                .session
+                .scratch
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .2
+                .path(),
+            mount
+        );
+        assert!(!fs::read_dir(&mount).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("turan-bw-")
+        }));
+        let edit_query = query.clone().with_view_id(format!("edit:{id}"));
+        let Screen::Form { action_id, .. } =
+            edit_query.screen(None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("expected form");
+        };
+        let edit_values = serde_json::from_value(json!({"name":"Edited Synthetic Login","username":"updated-user","password":"","uri":"","favorite":false})).unwrap();
+        edit_query
+            .screen(Some((&action_id, &edit_values)), &AtomicBool::new(false))
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&server).unwrap()).unwrap();
+        assert_eq!(saved[id]["login"]["password"], "SYNTHETIC_VAULT_PASSWORD");
+        assert_eq!(saved[id]["notes"], "preserve-note");
+        let create = serde_json::from_value(json!({"name":"Created Synthetic Login","username":"new-user","password":"SYNTHETIC_NEW_PASSWORD","uri":"https://example.com","favorite":false})).unwrap();
+        query
+            .screen(Some(("save:new", &create)), &AtomicBool::new(false))
+            .unwrap();
+        let delete = serde_json::from_value(json!({"confirm":true})).unwrap();
+        query
+            .screen(
+                Some(("delete:22345678-1234-1234-1234-123456789012", &delete)),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&server).unwrap()).unwrap();
+        assert!(saved.get("22345678-1234-1234-1234-123456789012").is_none());
+        query.invalidate_session();
+        assert!(!grant.valid());
+        assert!(matches!(
+            query.screen(None, &AtomicBool::new(false)).unwrap(),
+            Screen::Form { .. }
+        ));
+    }
+    #[test]
+    fn unlock_only_api_credentials_are_not_read_or_sent_during_vault_operations() {
+        use crate::plugin_secrets::{MemoryStore, SecretStore};
+        let (_root, mut query) = fixture("", json!({}));
+        query.plugin.manifest.preferences = serde_json::from_value(json!([{"id":"key","label":"API key","type":"secret","required":true,"unlock_only":true}])).unwrap();
+        let store = MemoryStore(Default::default());
+        store
+            .write(
+                "fixture",
+                &query.plugin.directory,
+                "key",
+                Some("synthetic-unlock-only"),
+            )
+            .unwrap();
+        assert!(
+            !query
+                .runtime_preferences(&store, false)
+                .unwrap()
+                .contains_key("key")
+        );
+        assert_eq!(
+            query.runtime_preferences(&store, true).unwrap()["key"],
+            "synthetic-unlock-only"
+        );
+        assert!(validate_manifest(&query.plugin.manifest).is_err());
+        query.plugin.manifest.volatile_session = true;
+        assert!(validate_manifest(&query.plugin.manifest).is_ok());
+    }
+    #[test]
+    fn incomplete_secure_setup_is_explained_without_executing_a_plugin() {
+        let (_root, mut query) = fixture("touch should-not-run\n", json!({}));
+        query.plugin.manifest.volatile_session = true;
+        query.plugin.manifest.preferences = serde_json::from_value(
+            json!([{"id":"client_id","label":"Client ID","type":"text","required":true}]),
+        )
+        .unwrap();
+        let error = query.screen(None, &AtomicBool::new(false)).err().unwrap();
+        assert!(error.contains("Settings → Plugins"));
+        assert!(!error.contains("response rejected"));
+        assert!(!query.plugin.directory.join("should-not-run").exists());
+    }
+    fn email_auth_fixture() -> (
+        TempDir,
+        PluginQuery,
+        serde_json::Map<String, serde_json::Value>,
+    ) {
+        crate::plugin_security::install();
+        crate::plugin_security::migration_complete();
+        let source = PathBuf::from(
+            std::env::var_os("TURAN_BITWARDEN_TEST_DIR").expect("set TURAN_BITWARDEN_TEST_DIR"),
+        );
+        let (root, mut query) = fixture("", json!({}));
+        install_native_bitwarden_fixture(&mut query, &source);
+        query.plugin.manifest.volatile_session = true;
+        query.plugin.manifest.interactive_auth = true;
+        query.plugin.manifest.timeout_ms = 120000;
+        let cli = query.plugin.directory.join("synthetic-email-cli");
+        fs::copy(query.plugin.directory.join("synthetic-bw"), &cli).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        query.plugin.preferences = serde_json::from_value(json!({"auth_mode":"password","bw_path":cli,"server_url":"https://vault.bitwarden.com","timeout_minutes":5.0})).unwrap();
+        let values = serde_json::from_value(json!({"server":"https://vault.bitwarden.eu","email":"synthetic@example.test","password":"SYNTHETIC_MASTER","method":"0"})).unwrap();
+        (root, query, values)
+    }
+    #[test]
+    #[ignore = "Real encrypted storage, synthetic email/MFA/device flow; requires TURAN_BITWARDEN_TEST_DIR"]
+    fn interactive_email_verification_round_trip() {
+        let (_root, query, values) = email_auth_fixture();
+        let worker = query.clone();
+        let task = std::thread::spawn(move || {
+            worker.screen(Some(("unlock", &values)), &AtomicBool::new(false))
+        });
+        let mut answered = Vec::new();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !task.is_finished() && Instant::now() < until {
+            if let Some(info) = query.auth_info() {
+                let (kind, code) = match info.kind {
+                    crate::plugin_security::AuthKind::TwoFactor => (1, "111111"),
+                    crate::plugin_security::AuthKind::DeviceVerification => (2, "222222"),
+                };
+                query.answer_auth(info.id, code.into()).unwrap();
+                answered.push(kind);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !task.is_finished() {
+            query.invalidate_session();
+        }
+        assert!(matches!(
+            task.join().unwrap().unwrap(),
+            Screen::Search { .. }
+        ));
+        assert_eq!(answered, vec![1, 2]);
+        assert!(query.auth_info().is_none());
+        // The selected EU realm survives restoring a volatile session even though
+        // the configured default was US. No client ID/API key was supplied.
+        assert!(matches!(
+            query.screen(None, &AtomicBool::new(false)).unwrap(),
+            Screen::Search { .. }
+        ));
+        query.invalidate_session();
+    }
+    #[test]
+    #[ignore = "Real encrypted storage; verifies lock cancels a waiting synthetic email challenge"]
+    fn interactive_email_verification_is_cancelled_by_lock() {
+        let (_root, query, values) = email_auth_fixture();
+        let worker = query.clone();
+        let task = std::thread::spawn(move || {
+            worker.screen(Some(("unlock", &values)), &AtomicBool::new(false))
+        });
+        let until = Instant::now() + Duration::from_secs(20);
+        while query.auth_info().is_none() && !task.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let prompt = query.auth_info();
+        query.invalidate_session();
+        assert!(prompt.is_some());
+        assert!(
+            query
+                .answer_auth(prompt.unwrap().id, "111111".into())
+                .is_err()
+        );
+        assert!(task.join().unwrap().is_err());
+        assert!(query.auth_info().is_none());
+        assert!(query.plugin.session.state.lock().unwrap().is_none());
+    }
+    #[test]
+    fn optional_api_credentials_do_not_block_changing_the_password_login_server() {
+        use crate::plugin_secrets::{MemoryStore, SecretStore, storage_key};
+        let root = tempdir().unwrap();
+        let mut definition = manifest("optional-auth", "optional-auth");
+        definition["preferences"] = json!([
+            {"id":"server","label":"Server","type":"text","default":"https://a.example"},
+            {"id":"key","label":"Optional key","type":"secret","secret_scope":["server"]}
+        ]);
+        let directory = install(root.path(), "optional-auth", definition)
+            .canonicalize()
+            .unwrap();
+        let mut plugins = Plugins {
+            root: root.path().into(),
+            database: open_database(&root.path().join("settings.sqlite3")),
+            search: PluginSearch::default(),
+        };
+        plugins.reload();
+        let store = MemoryStore(Default::default());
+        plugins
+            .save_preferences_using(
+                "optional-auth",
+                &serde_json::from_value(
+                    json!({"server":"https://a.example","key":"synthetic-old-key"}),
+                )
+                .unwrap(),
+                &store,
+            )
+            .unwrap();
+        let before = plugins.entries().remove(0);
+        let key = storage_key(&before.manifest.preferences[1], &before.preferences);
+        plugins
+            .save_preferences_using(
+                "optional-auth",
+                &serde_json::from_value(json!({"server":"https://b.example","key":""})).unwrap(),
+                &store,
+            )
+            .unwrap();
+        assert!(
+            store
+                .read("optional-auth", &directory, &key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            plugins.entries()[0].preferences["server"],
+            "https://b.example"
+        );
     }
 }

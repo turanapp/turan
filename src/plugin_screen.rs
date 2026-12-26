@@ -22,6 +22,7 @@ struct Page {
     results: Vec<SearchResult>,
     form: Option<Entity<PluginForm>>,
     selected: usize,
+    item_actions: Vec<Vec<SearchResult>>,
     _submit: Option<Subscription>,
     _edit: Option<Subscription>,
     composer: Option<Entity<InputState>>,
@@ -34,11 +35,25 @@ pub struct PluginScreen {
     synced_query: Option<String>,
     pending: Option<(PluginQuery, Screen)>,
     chat_scroll: gpui::ScrollHandle,
+    result_scroll: gpui::ScrollHandle,
     pages: Vec<Page>,
     task: Option<Task<()>>,
     cancel: Option<Cancellation>,
     loading: bool,
     message: Option<String>,
+    revealed: Option<crate::plugin_security::GrantedSecret>,
+    reveal_timer: Option<Task<()>>,
+    expiry_timer: Option<Task<()>>,
+    security_epoch: u64,
+    sensitive: bool,
+    root_query: PluginQuery,
+    action_menu: Option<Entity<crate::ui::select::GlassSelect>>,
+    menu_for: Option<usize>,
+    _menu_events: Option<Subscription>,
+    auth_id: Option<u64>,
+    auth_input: Option<Entity<InputState>>,
+    auth_events: Option<Subscription>,
+    auth_poll: Option<Task<()>>,
 }
 impl EventEmitter<Back> for PluginScreen {}
 impl PluginScreen {
@@ -83,6 +98,8 @@ impl PluginScreen {
                 _ => {}
             }
         });
+        let sensitive = query.is_sensitive();
+        let root_query = query.clone();
         let mut screen = Self {
             focus: cx.focus_handle(),
             input,
@@ -90,15 +107,70 @@ impl PluginScreen {
             synced_query: None,
             pending: None,
             chat_scroll: gpui::ScrollHandle::default(),
+            result_scroll: gpui::ScrollHandle::default(),
             pages: Vec::new(),
             task: None,
             cancel: None,
             loading: false,
             message: None,
+            revealed: None,
+            reveal_timer: None,
+            expiry_timer: None,
+            security_epoch: crate::plugin_security::epoch(),
+            sensitive,
+            root_query,
+            action_menu: None,
+            menu_for: None,
+            _menu_events: None,
+            auth_id: None,
+            auth_input: None,
+            auth_events: None,
+            auth_poll: None,
         };
+        if sensitive {
+            screen.auth_poll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    gpui::Timer::after(std::time::Duration::from_millis(100)).await;
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.auth_id != this.root_query.auth_info().map(|info| info.id) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
         screen.focus.focus(window);
         screen.load(query, None, window, cx);
         screen
+    }
+    fn submit_auth(&mut self, cx: &mut Context<Self>) {
+        if !self.security_valid() {
+            return;
+        }
+        let (Some(id), Some(input)) = (self.auth_id, self.auth_input.as_ref()) else {
+            return;
+        };
+        let code = input.read(cx).value().to_string();
+        match self.root_query.answer_auth(id, code) {
+            Ok(()) => {
+                self.auth_input = None;
+                self.auth_events = None;
+                self.auth_id = None;
+                self.message = Some("Verifying…".into());
+            }
+            Err(error) => self.message = Some(error),
+        }
+        cx.notify();
+    }
+    fn security_valid(&self) -> bool {
+        !self.sensitive
+            || (self.security_epoch == crate::plugin_security::epoch()
+                && !crate::plugin_security::locked())
     }
     fn clear_search(&mut self) {
         self.cancel.take();
@@ -137,7 +209,8 @@ impl PluginScreen {
         self.focus.focus(window);
     }
     fn submit_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.loading || !self.security_valid() {
+            cx.notify();
             return;
         }
         let Some(page) = self.pages.last() else {
@@ -160,7 +233,8 @@ impl PluginScreen {
         self.load(query, Some((action, values)), window, cx);
     }
     fn submit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.loading || !self.security_valid() {
+            cx.notify();
             return;
         }
         let Some(page) = self.pages.last() else {
@@ -187,11 +261,24 @@ impl PluginScreen {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if query.locks_session() && self.sensitive {
+            query.invalidate_session();
+            crate::clipboard::clear_secret();
+            self.cancel.take();
+            self.task.take();
+            self.pending = None;
+            self.pages.clear();
+            self.loading = false;
+        }
         if self.pages.len() >= 32 {
             self.message = Some("Go back before opening more plugin pages.".into());
             cx.notify();
             return;
         }
+        self.revealed = None;
+        self.reveal_timer = None;
+        self.action_menu = None;
+        self.menu_for = None;
         self.cancel.take();
         self.task.take();
         let cancellation = Cancellation::default();
@@ -208,6 +295,7 @@ impl PluginScreen {
         token: std::sync::Arc<std::sync::atomic::AtomicBool>,
         cx: &mut Context<Self>,
     ) {
+        let epoch = self.security_epoch;
         let invocation = query.clone();
         let background = cx.background_spawn(async move {
             invocation.screen(
@@ -218,6 +306,13 @@ impl PluginScreen {
         self.task = Some(cx.spawn(async move |this, cx| {
             let outcome = background.await;
             let _ = this.update(cx, |this, cx| {
+                if this.sensitive
+                    && (epoch != crate::plugin_security::epoch()
+                        || crate::plugin_security::locked())
+                {
+                    cx.notify();
+                    return;
+                }
                 // Window-dependent page creation is deferred until render.
                 this.loading = false;
                 match outcome {
@@ -230,7 +325,17 @@ impl PluginScreen {
         cx.notify();
     }
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revealed = None;
+        self.reveal_timer = None;
+        self.menu_for = None;
+        self.action_menu = None;
+        if let Some(form) = self.pages.last().and_then(|page| page.form.clone()) {
+            form.update(cx, |form, cx| form.clear_secret_inputs(window, cx));
+        }
         if self.loading {
+            if self.sensitive {
+                self.root_query.invalidate_session();
+            }
             self.cancel.take();
             self.task.take();
             self.loading = false;
@@ -263,13 +368,87 @@ impl PluginScreen {
         }
     }
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        self.activate_result(index, false, window, cx);
+    }
+    fn activate_result(
+        &mut self,
+        index: usize,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.security_valid() {
+            cx.notify();
             return;
         }
-        let Some(result) = self.pages.last().and_then(|p| p.results.get(index)) else {
+        let Some(result) = self.pages.last().and_then(|p| {
+            if secondary {
+                p.item_actions
+                    .get(p.selected)
+                    .and_then(|actions| actions.get(index))
+            } else {
+                p.results.get(index)
+            }
+        }) else {
             return;
         };
+        if self.loading
+            && !matches!(&result.action, ResultAction::OpenPluginView(query) if query.locks_session())
+        {
+            return;
+        }
         match &result.action {
+            ResultAction::SecureCopy(action) | ResultAction::RevealSecret(action) => {
+                let reveal = matches!(result.action, ResultAction::RevealSecret(_));
+                let epoch = self.security_epoch;
+                let action = action.clone();
+                self.loading = true;
+                let background = cx.background_spawn(async move { action() });
+                self.task = Some(cx.spawn(async move |this, cx| {
+                    let result = background.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.sensitive
+                            && (epoch != crate::plugin_security::epoch()
+                                || crate::plugin_security::locked())
+                        {
+                            cx.notify();
+                            return;
+                        }
+                        this.loading = false;
+                        this.message = Some(match result {
+                            Ok(text) if text.valid() => {
+                                if reveal {
+                                    let duration =
+                                        text.remaining(std::time::Duration::from_secs(15));
+                                    this.revealed = Some(text);
+                                    this.reveal_timer = Some(cx.spawn(async move |this, cx| {
+                                        gpui::Timer::after(duration).await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.revealed = None;
+                                            cx.notify();
+                                        });
+                                    }));
+                                    "Password hidden again after 15 seconds".into()
+                                } else {
+                                    match crate::clipboard::write_secret(&text, cx) {
+                                        Ok(()) => "Copied · clears within 30 seconds".into(),
+                                        Err(_) => {
+                                            "Protected clipboard unavailable. Nothing was copied."
+                                                .into()
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) | Err(_) => {
+                                this.revealed = None;
+                                crate::clipboard::clear_secret();
+                                "Unable to copy. Unlock the vault and try again.".into()
+                            }
+                        });
+                        cx.notify();
+                    });
+                }));
+            }
             ResultAction::OpenPluginView(query) => {
                 let query = query.clone();
                 self.load(query, None, window, cx);
@@ -280,12 +459,20 @@ impl PluginScreen {
                 cx.notify();
             }
             ResultAction::Run(action) => {
+                let epoch = self.security_epoch;
                 let action = action.clone();
                 self.loading = true;
                 let background = cx.background_spawn(async move { action() });
                 self.task = Some(cx.spawn(async move |this, cx| {
                     let result = background.await;
                     let _ = this.update(cx, |this, cx| {
+                        if this.sensitive
+                            && (epoch != crate::plugin_security::epoch()
+                                || crate::plugin_security::locked())
+                        {
+                            cx.notify();
+                            return;
+                        }
                         this.loading = false;
                         this.message = Some(
                             result
@@ -303,13 +490,85 @@ impl PluginScreen {
 impl Render for PluginScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
+        if self.sensitive && self.security_epoch != crate::plugin_security::epoch() {
+            self.security_epoch = crate::plugin_security::epoch();
+            self.cancel.take();
+            self.task.take();
+            self.pending = None;
+            self.pages.clear();
+            self.revealed = None;
+            self.reveal_timer = None;
+            self.expiry_timer = None;
+            self.action_menu = None;
+            self.menu_for = None;
+            self.loading = false;
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.message = Some("Vault locked by a system security event.".into());
+            if !crate::plugin_security::locked() {
+                self.load(self.root_query.clone(), None, window, cx);
+            }
+        }
         if let Some((mut query, screen)) = self.pending.take() {
+            self.message = None;
+            self.result_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.expiry_timer = None;
+            if let Some((at, route)) = screen.expiration() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let duration = std::time::Duration::from_secs(
+                    at.saturating_sub(now)
+                        .min(crate::plugin_security::MAX_SESSION_SECONDS),
+                );
+                let expired_query = query.clone().with_view_id(route.to_owned());
+                self.expiry_timer = Some(cx.spawn(async move |this, cx| {
+                    gpui::Timer::after(duration).await;
+                    let _ = this.update(cx, |this, cx| {
+                        expired_query.invalidate_session();
+                        crate::clipboard::clear_secret();
+                        this.cancel.take();
+                        this.task.take();
+                        this.pending = None;
+                        this.pages.clear();
+                        this.revealed = None;
+                        this.reveal_timer = None;
+                        this.action_menu = None;
+                        this.menu_for = None;
+                        this.message = None;
+                        let cancellation = Cancellation::default();
+                        let token = cancellation.token();
+                        this.cancel = Some(cancellation);
+                        this.loading = true;
+                        this.load_in(expired_query, None, token, cx);
+                    });
+                }));
+            }
+            if matches!(
+                screen,
+                Screen::Search {
+                    reset_navigation: true,
+                    ..
+                } | Screen::Form {
+                    reset_navigation: true,
+                    ..
+                } | Screen::Detail {
+                    reset_navigation: true,
+                    ..
+                }
+            ) {
+                self.pages.clear();
+            }
             if let Screen::Chat {
                 view_id: Some(id), ..
             } = &screen
             {
                 query = query.with_view_id(id.clone());
             }
+            let item_actions = query.item_actions(&screen);
+            self.menu_for = None;
+            self.action_menu = None;
             let results = match &screen {
                 Screen::List { items, .. }
                 | Screen::Detail { actions: items, .. }
@@ -318,16 +577,6 @@ impl Render for PluginScreen {
                 _ => Vec::new(),
             };
             let search = matches!(screen, Screen::Search { .. });
-            let retained_form = if search
-                && self
-                    .pages
-                    .last()
-                    .is_some_and(|p| matches!(p.screen, Screen::Search { .. }))
-            {
-                self.pages.last().and_then(|p| p.form.clone())
-            } else {
-                None
-            };
             if search
                 && self
                     .pages
@@ -363,7 +612,7 @@ impl Render for PluginScreen {
                     self.input.update(cx, |input, cx| {
                         input.set_placeholder(placeholder.clone(), window, cx)
                     });
-                    Some(retained_form.unwrap_or_else(|| {
+                    Some({
                         cx.new(|cx| {
                             PluginForm::new(
                                 fields.clone(),
@@ -374,7 +623,7 @@ impl Render for PluginScreen {
                             )
                             .compact()
                         })
-                    }))
+                    })
                 }
                 Screen::Form {
                     fields,
@@ -425,7 +674,11 @@ impl Render for PluginScreen {
                         {
                             let query = page.query.clone();
                             let id = action_id.clone();
-                            this.load(query, Some((id, event.0.clone())), window, cx);
+                            let values = event.0.clone();
+                            if let Some(form) = page.form.clone() {
+                                form.update(cx, |form, cx| form.clear_secret_inputs(window, cx));
+                            }
+                            this.load(query, Some((id, values)), window, cx);
                         }
                     }
                 })
@@ -451,6 +704,7 @@ impl Render for PluginScreen {
                 query,
                 screen,
                 results,
+                item_actions,
                 form,
                 selected: 0,
                 _submit: subscription,
@@ -460,13 +714,102 @@ impl Render for PluginScreen {
             });
             self.focus_page(window, cx);
         }
+        if let Some(page) = self.pages.last() {
+            if self.menu_for != Some(page.selected) {
+                self.menu_for = Some(page.selected);
+                self.action_menu = None;
+                if let Some(actions) = page
+                    .item_actions
+                    .get(page.selected)
+                    .filter(|a| !a.is_empty())
+                {
+                    let choices = actions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, action)| crate::ui::select::SelectOption {
+                            label: action.title.clone(),
+                            value: index.to_string(),
+                        })
+                        .collect();
+                    let menu = cx.new(|cx| {
+                        crate::ui::select::GlassSelect::new(choices, String::new(), window, cx)
+                            .action_menu("Actions ⌘K")
+                    });
+                    self._menu_events = Some(cx.subscribe_in(
+                        &menu,
+                        window,
+                        |this, menu, _: &crate::ui::select::Changed, window, cx| {
+                            let index = menu.read(cx).value().parse::<usize>().ok();
+                            if let Some(index) = index {
+                                this.activate_result(index, true, window, cx);
+                            }
+                            this.menu_for = None;
+                            cx.notify();
+                        },
+                    ));
+                    self.action_menu = Some(menu);
+                }
+            }
+        }
+        let auth_info = self.root_query.auth_info();
+        if self.auth_id != auth_info.map(|info| info.id) {
+            self.auth_id = auth_info.map(|info| info.id);
+            self.auth_input = None;
+            self.auth_events = None;
+            if auth_info.is_some() {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Verification code")
+                        .masked(true)
+                });
+                self.auth_events = Some(cx.subscribe(&input, |this, _, event, cx| {
+                    if matches!(event, InputEvent::PressEnter { secondary: false }) {
+                        this.submit_auth(cx);
+                    }
+                }));
+                input.update(cx, |input, cx| input.focus(window, cx));
+                self.auth_input = Some(input);
+            }
+        }
         let page = self.pages.last();
         let chat = page.is_some_and(|page| matches!(page.screen, Screen::Chat { .. }));
         let search = page.is_some_and(|page| matches!(page.screen, Screen::Search { .. }));
         let title = page
             .map(|page| page.screen.title().to_owned())
-            .unwrap_or_else(|| "Plugin".into());
-        let content = if let Some(page) = page {
+            .unwrap_or_else(|| self.root_query.title().to_owned());
+        let content = if let (Some(info), Some(input)) = (auth_info, self.auth_input.as_ref()) {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .px(px(10.))
+                .py(px(20.))
+                .child(div().text_size(px(14.)).child(match info.kind {
+                    crate::plugin_security::AuthKind::TwoFactor => "Enter your two-step login code",
+                    crate::plugin_security::AuthKind::DeviceVerification => {
+                        "Enter the verification code sent to your Bitwarden email"
+                    }
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .child("Press Enter to verify · Escape cancels sign-in"),
+                )
+                .child(
+                    div()
+                        .capture_action(|_: &gpui_component::input::Copy, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .capture_action(|_: &gpui_component::input::Cut, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .child(Input::new(input).small()),
+                )
+                .into_any_element()
+        } else if let Some(page) = page {
             match &page.screen {
                 Screen::Chat { messages, .. } => div()
                     .id("plugin-chat-messages")
@@ -551,6 +894,10 @@ impl Render for PluginScreen {
                     }))
                     .into_any_element(),
                 Screen::List { .. } | Screen::Search { .. } => div()
+                    .id("plugin-result-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.result_scroll)
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -562,7 +909,7 @@ impl Render for PluginScreen {
                                 .text_size(px(12.))
                                 .text_color(rgb(palette.muted))
                                 .child(if search {
-                                    "Type text above, then press Enter to translate."
+                                    "Enter a search and press Enter."
                                 } else {
                                     "No results"
                                 }),
@@ -571,6 +918,7 @@ impl Render for PluginScreen {
                     .children(page.results.iter().enumerate().map(|(index, result)| {
                         div()
                             .id(("plugin-result", index))
+                            .flex_none()
                             .min_h(px(44.))
                             .px(px(10.))
                             .py(px(6.))
@@ -586,18 +934,40 @@ impl Render for PluginScreen {
                                 row.bg(palette.surface(palette.selected))
                             })
                             .hover(|row| row.bg(palette.surface(palette.hover)))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                Icon::empty()
+                                    .path(result.symbol.path())
+                                    .size(px(20.))
+                                    .text_color(rgb(palette.muted)),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    .line_height(px(20.))
-                                    .child(result.title.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .line_height(px(20.))
+                                            .truncate()
+                                            .child(result.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
+                                            .text_color(rgb(palette.muted))
+                                            .truncate()
+                                            .child(result.subtitle.clone()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
-                                    .line_height(px(16.))
                                     .text_color(rgb(palette.muted))
-                                    .child(result.subtitle.clone()),
+                                    .child(result.kind),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate(index, window, cx)
@@ -615,36 +985,95 @@ impl Render for PluginScreen {
                         },
                     )
                     .into_any_element(),
-                Screen::Detail { markdown: text, .. } => div()
+                Screen::Detail {
+                    markdown: text,
+                    fields,
+                    ..
+                } => div()
+                    .id("plugin-detail-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.result_scroll)
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(markdown(
-                        ("plugin-markdown", self.pages.len()),
-                        text.clone(),
-                        window,
-                        cx,
-                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .px(px(10.))
+                            .py(px(10.))
+                            .when(!text.is_empty(), |panel| {
+                                panel.child(markdown(
+                                    ("plugin-markdown", self.pages.len()),
+                                    text.clone(),
+                                    window,
+                                    cx,
+                                ))
+                            })
+                            .children(fields.iter().map(|field| {
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(18.))
+                                    .child(
+                                        div()
+                                            .w(px(92.))
+                                            .flex_none()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.muted))
+                                            .child(field.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(13.))
+                                            .whitespace_normal()
+                                            .child(field.value.clone()),
+                                    )
+                            })),
+                    )
                     .children(page.results.iter().enumerate().map(|(index, result)| {
                         div()
                             .id(("plugin-detail-action", index))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .text_size(px(11.))
-                            .rounded(px(5.))
+                            .flex_none()
+                            .min_h(px(44.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(14.))
+                            .rounded(px(8.))
                             .cursor_pointer()
-                            .bg(palette.surface(if page.selected == index {
-                                palette.selected
-                            } else {
-                                palette.button
-                            }))
+                            .when(page.selected == index, |row| {
+                                row.bg(palette.surface(palette.selected))
+                            })
+                            .hover(|row| row.bg(palette.surface(palette.hover)))
                             .child(result.title.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate(index, window, cx)
                             }))
                     }))
                     .into_any_element(),
-                Screen::Form { .. } => page.form.clone().unwrap().into_any_element(),
+                Screen::Form { message, .. } => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .when_some(message.clone(), |panel, message| {
+                        panel.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.muted))
+                                .child(message),
+                        )
+                    })
+                    .child(page.form.clone().unwrap())
+                    .into_any_element(),
             }
         } else {
             div().into_any_element()
@@ -660,6 +1089,38 @@ impl Render for PluginScreen {
             .line_height(px(19.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.sensitive
+                    && event.keystroke.key == "l"
+                    && event.keystroke.modifiers.platform
+                    && event.keystroke.modifiers.shift
+                {
+                    this.root_query.invalidate_session();
+                    crate::clipboard::clear_secret();
+                    this.cancel.take();
+                    this.task.take();
+                    this.pending = None;
+                    this.pages.clear();
+                    this.loading = false;
+                    this.load(this.root_query.clone(), None, window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if event.keystroke.key == "k" && event.keystroke.modifiers.platform {
+                    if let Some(menu) = this.action_menu.clone() {
+                        menu.update(cx, |menu, cx| menu.open_menu(window, cx));
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    return;
+                }
+                if this
+                    .action_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.read(cx).is_open())
+                {
+                    return;
+                }
                 if this
                     .pages
                     .last()
@@ -676,6 +1137,26 @@ impl Render for PluginScreen {
                 }
                 if this.loading {
                     return;
+                }
+                if event.keystroke.key == "c" && event.keystroke.modifiers.platform {
+                    let copy = this
+                        .pages
+                        .last()
+                        .filter(|page| {
+                            matches!(page.screen, Screen::List { .. } | Screen::Search { .. })
+                        })
+                        .and_then(|page| page.item_actions.get(page.selected))
+                        .and_then(|actions| {
+                            actions.iter().position(|action| {
+                                matches!(action.action, ResultAction::SecureCopy(_))
+                            })
+                        });
+                    if let Some(index) = copy {
+                        this.activate_result(index, true, window, cx);
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
                 }
                 if let Some(page) = this.pages.last_mut() {
                     if matches!(
@@ -694,9 +1175,14 @@ impl Render for PluginScreen {
                             {
                                 let index = page.selected;
                                 this.activate(index, window, cx);
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                return;
                             }
                             _ => return,
                         }
+                        let offset = usize::from(matches!(page.screen, Screen::Detail { .. }));
+                        this.result_scroll.scroll_to_item(page.selected + offset);
                         cx.stop_propagation();
                         window.prevent_default();
                         cx.notify();
@@ -733,33 +1219,21 @@ impl Render for PluginScreen {
                         )
                     })
                     .when(search, |header| {
-                        header.child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.input)
-                                    .large()
-                                    .appearance(false)
-                                    .text_size(px(22.))
-                                    .line_height(px(30.)),
-                            ),
-                        )
+                        header
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.input)
+                                        .large()
+                                        .appearance(false)
+                                        .text_size(px(22.))
+                                        .line_height(px(30.)),
+                                ),
+                            )
+                            .when_some(
+                                self.pages.last().and_then(|page| page.form.clone()),
+                                |header, form| header.child(div().flex_none().child(form)),
+                            )
                     }),
-            )
-            .when_some(
-                self.pages
-                    .last()
-                    .filter(|page| matches!(page.screen, Screen::Search { .. }))
-                    .and_then(|page| page.form.clone()),
-                |panel, form| {
-                    panel.child(
-                        div()
-                            .flex_none()
-                            .px(px(24.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(palette.divider())
-                            .child(form),
-                    )
-                },
             )
             .child(
                 div()
@@ -768,8 +1242,27 @@ impl Render for PluginScreen {
                     .min_h_0()
                     .px(px(14.))
                     .py(px(8.))
-                    .when(!chat, |panel| panel.overflow_y_scroll())
-                    .when(chat, |panel| panel.overflow_hidden())
+                    .when(
+                        !chat
+                            && !self.pages.last().is_some_and(|page| {
+                                matches!(
+                                    page.screen,
+                                    Screen::List { .. }
+                                        | Screen::Search { .. }
+                                        | Screen::Detail { .. }
+                                )
+                            }),
+                        |panel| panel.overflow_y_scroll(),
+                    )
+                    .when(
+                        chat || self.pages.last().is_some_and(|page| {
+                            matches!(
+                                page.screen,
+                                Screen::List { .. } | Screen::Search { .. } | Screen::Detail { .. }
+                            )
+                        }),
+                        |panel| panel.overflow_hidden(),
+                    )
                     .child(content),
             )
             .when_some(
@@ -821,18 +1314,41 @@ impl Render for PluginScreen {
                     )
                 },
             )
+            .when_some(
+                self.revealed
+                    .as_ref()
+                    .filter(|secret| secret.valid())
+                    .map(|secret| secret.text.0.clone()),
+                |panel, secret| {
+                    panel.child(
+                        div()
+                            .px(px(22.))
+                            .py(px(8.))
+                            .text_size(px(13.))
+                            .whitespace_normal()
+                            .child(secret),
+                    )
+                },
+            )
             .when(!chat || self.loading || self.message.is_some(), |panel| {
                 panel.child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .h(px(28.))
+                        .min_h(px(42.))
                         .px(px(22.))
+                        .gap(px(12.))
+                        .border_t_1()
+                        .border_color(palette.divider())
                         .text_size(px(11.))
                         .text_color(rgb(palette.muted))
-                        .child(if self.loading {
-                            "Loading…".into()
+                        .child(div().flex_1().min_w_0().child(if self.loading {
+                            if auth_info.is_some() {
+                                "Waiting for verification code…".into()
+                            } else {
+                                "Loading…".into()
+                            }
                         } else {
                             self.message.clone().unwrap_or_else(|| {
                                 if search {
@@ -841,14 +1357,17 @@ impl Render for PluginScreen {
                                         .last()
                                         .is_some_and(|page| !page.results.is_empty())
                                     {
-                                        "↵ Copy · Esc Back".into()
+                                        "↵ Open · Esc Back".into()
                                     } else {
-                                        "↵ Translate · Esc Back".into()
+                                        "↵ Search · Esc Back".into()
                                     }
                                 } else {
                                     "Esc Back".into()
                                 }
                             })
+                        }))
+                        .when_some(self.action_menu.clone(), |row, menu| {
+                            row.child(div().w(px(112.)).child(menu))
                         }),
                 )
             })
@@ -885,4 +1404,83 @@ fn markdown(
                 .paragraph_gap(gpui::rems(0.35))
                 .heading_font_size(|level, _| px(if level <= 2 { 15. } else { 13. })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui::test]
+    fn navigating_and_dropping_a_vault_view_do_not_clear_the_app_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let observation = crate::clipboard::observe_secret_clears();
+        let (_directory, query) =
+            crate::plugins::tests::fixture("", serde_json::json!({"items":[]}));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let screen = cx.new(|cx| PluginScreen::new(query, input, window, cx));
+            screen.update(cx, |screen, cx| {
+                screen.sensitive = true;
+                screen.load(screen.root_query.clone(), None, window, cx);
+            });
+            drop(screen);
+            let select = cx.new(|cx| {
+                crate::ui::select::GlassSelect::new(Vec::new(), String::new(), window, cx)
+            });
+            gpui_component::Root::new(select, window, cx)
+        });
+        cx.update(|_, _| assert_eq!(observation.count(), 0));
+        // Confirm the recorder would catch a clear, without touching a real board.
+        crate::clipboard::clear_secret();
+        assert_eq!(observation.count(), 1);
+    }
+
+    #[gpui::test]
+    fn arrow_navigation_keeps_plugin_rows_visible(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_directory, query) =
+            crate::plugins::tests::fixture("", serde_json::json!({"items":[]}));
+        let mut screen = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let entity = cx.new(|cx| PluginScreen::new(query, input, window, cx));
+            entity.update(cx, |screen, _| {
+                screen.cancel.take();
+                screen.task.take();
+                screen.loading = false;
+                let items: Vec<_> = (0..40).map(|i| serde_json::json!({"id":i.to_string(),"title":format!("Login {i}"),"action":{"type":"view","view_id":"vault"}})).collect();
+                screen.pending = Some((screen.root_query.clone(), serde_json::from_value(serde_json::json!({"type":"list","title":"Vault","items":items})).unwrap()));
+            });
+            screen = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let screen = screen.unwrap();
+        for _ in 0..30 {
+            cx.simulate_keystrokes("down");
+        }
+        cx.update(|_, cx| {
+            assert_eq!(screen.read(cx).pages.last().unwrap().selected, 30);
+            assert!(screen.read(cx).result_scroll.offset().y < px(0.));
+        });
+        for _ in 0..30 {
+            cx.simulate_keystrokes("up");
+        }
+        cx.update(|_, cx| {
+            assert_eq!(screen.read(cx).pages.last().unwrap().selected, 0);
+            assert_eq!(screen.read(cx).result_scroll.offset().y, px(0.));
+        });
+        screen.update_in(cx, |screen, _, cx| {
+            let actions: Vec<_> = (0..40).map(|i| serde_json::json!({"id":i.to_string(),"title":format!("Action {i}"),"action":{"type":"view","view_id":"vault"}})).collect();
+            screen.pending = Some((screen.root_query.clone(), serde_json::from_value(serde_json::json!({"type":"detail","title":"Login","markdown":"","fields":[{"label":"Username","value":"test-user"},{"label":"Password","value":"••••••••"},{"label":"Website","value":"https://example.com"}],"actions":actions})).unwrap()));
+            cx.notify();
+        });
+        for _ in 0..30 {
+            cx.simulate_keystrokes("down");
+        }
+        cx.update(|_, cx| {
+            assert_eq!(screen.read(cx).pages.last().unwrap().selected, 30);
+            assert!(screen.read(cx).result_scroll.offset().y < px(0.));
+        });
+    }
 }

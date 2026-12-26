@@ -1,5 +1,4 @@
-//! An opaque, searchable dropdown for glass windows. Component Select uses the
-//! transparent root background for its popup, so it cannot cover underlying text.
+//! A compact glass-themed select with a single, readable popup surface.
 use crate::{appearance::Palette, command_icons::Symbol};
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -25,6 +24,7 @@ struct Menu {
     choices: Vec<SelectOption>,
     input: Entity<InputState>,
     highlighted: usize,
+    selected: Option<String>,
     scroll: gpui::ScrollHandle,
     _change: Subscription,
 }
@@ -34,7 +34,7 @@ impl Menu {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search options…"));
         let change = cx.subscribe(&input, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
-                this.highlighted = 0;
+                this.highlighted = this.initial_highlight(cx);
                 this.scroll.scroll_to_item(0);
                 cx.notify();
             }
@@ -43,8 +43,19 @@ impl Menu {
             choices,
             input,
             highlighted: 0,
+            selected: None,
             scroll: Default::default(),
             _change: change,
+        }
+    }
+    fn initial_highlight(&self, cx: &gpui::App) -> usize {
+        if self.input.read(cx).value().is_empty() {
+            self.matches(cx)
+                .iter()
+                .position(|index| Some(&self.choices[*index].value) == self.selected.as_ref())
+                .unwrap_or(0)
+        } else {
+            0
         }
     }
     fn matches(&self, cx: &gpui::App) -> Vec<usize> {
@@ -64,12 +75,21 @@ impl Render for Menu {
         let palette = Palette::current(cx);
         let matches = self.matches(cx);
         div()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px(230.))
-            .p(px(4.))
-            .rounded_lg()
+            .p(px(5.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(gpui::Hsla::from(rgb(palette.selection_border)).opacity(0.22))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::Hsla::from(rgb(palette.border)).opacity(0.24),
+                offset: gpui::point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(-4.),
+            }])
             .flex()
             .flex_col()
-            .bg(rgb(palette.card))
+            .bg(rgb(palette.sidebar))
             .text_color(rgb(palette.text))
             .text_size(px(12.))
             .line_height(px(18.))
@@ -99,10 +119,28 @@ impl Render for Menu {
             }))
             .child(
                 div()
-                    .p(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(9.))
+                    .py(px(5.))
+                    .mb(px(4.))
                     .border_b_1()
                     .border_color(palette.divider())
-                    .child(Input::new(&self.input).small().text_size(px(12.))),
+                    .child(
+                        Icon::empty()
+                            .path(Symbol::FileSearch.path())
+                            .size(px(14.))
+                            .text_color(rgb(palette.muted)),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.input)
+                                .appearance(false)
+                                .small()
+                                .text_size(px(12.)),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -116,22 +154,40 @@ impl Render for Menu {
                     .children(matches.into_iter().enumerate().map(|(position, index)| {
                         let choice = &self.choices[index];
                         let value = choice.value.clone();
+                        let selected = self.selected.as_deref() == Some(choice.value.as_str());
                         div()
                             .id(("plugin-select-option", index))
-                            .rounded_md()
+                            .rounded(px(8.))
+                            .min_h(px(32.))
                             .px(px(10.))
-                            .py(px(7.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
                             .cursor_pointer()
-                            .bg(rgb(if position == self.highlighted {
-                                palette.selected
-                            } else {
-                                palette.card
-                            }))
-                            .hover(|row| row.bg(rgb(palette.hover)))
-                            .child(choice.label.clone())
-                            .on_click(
-                                cx.listener(move |_, _, _, cx| cx.emit(Pick(Some(value.clone())))),
+                            .when(position == self.highlighted, |row| {
+                                row.bg(palette.surface(palette.selected))
+                            })
+                            .hover(|row| row.bg(palette.surface(palette.hover)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(choice.label.clone()),
                             )
+                            .child(div().w(px(12.)).flex_none().flex().justify_center().when(
+                                selected,
+                                |indicator| {
+                                    indicator.child(
+                                        div().size(px(5.)).rounded_full().bg(rgb(palette.accent)),
+                                    )
+                                },
+                            ))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(Pick(Some(value.clone())));
+                            }))
                     })),
             )
     }
@@ -141,6 +197,7 @@ pub struct GlassSelect {
     choices: Vec<SelectOption>,
     value: String,
     open: bool,
+    trigger_label: Option<String>,
     focus: FocusHandle,
     menu: Entity<Menu>,
     _pick: Subscription,
@@ -158,7 +215,7 @@ impl GlassSelect {
             this.open = false;
             this.focus.focus(window);
             if let Some(value) = &event.0 {
-                if this.value != *value {
+                if this.trigger_label.is_some() || this.value != *value {
                     this.value = value.clone();
                     cx.emit(Changed);
                 }
@@ -169,10 +226,34 @@ impl GlassSelect {
             choices,
             value,
             open: false,
+            trigger_label: None,
             focus: cx.focus_handle(),
             menu,
             _pick: pick,
         }
+    }
+    pub fn action_menu(mut self, label: impl Into<String>) -> Self {
+        self.trigger_label = Some(label.into());
+        self
+    }
+    pub fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        if self.open {
+            self.menu.update(cx, |menu, cx| {
+                menu.selected = if self.trigger_label.is_none() {
+                    Some(self.value.clone())
+                } else {
+                    None
+                };
+                menu.input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
+                menu.highlighted = menu.initial_highlight(cx);
+                menu.scroll.scroll_to_item(menu.highlighted);
+            });
+        }
+        cx.notify();
     }
     pub fn value(&self) -> &str {
         &self.value
@@ -185,26 +266,34 @@ impl Render for GlassSelect {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let menu = self.menu.clone();
-        let label = self
-            .choices
-            .iter()
-            .find(|c| c.value == self.value)
-            .map(|c| c.label.clone())
-            .unwrap_or_else(|| "Select an option".into());
+        let label = self.trigger_label.clone().unwrap_or_else(|| {
+            self.choices
+                .iter()
+                .find(|c| c.value == self.value)
+                .map(|c| c.label.clone())
+                .unwrap_or_else(|| "Select an option".into())
+        });
         let focus = self.menu.read(cx).input.read(cx).focus_handle(cx);
         div().w_full().track_focus(&self.focus).child(
             Popover::new("plugin-select-menu")
+                .appearance(false)
                 .open(self.open)
                 .track_focus(&focus)
-                .bg(rgb(palette.card))
-                .border_color(palette.divider())
                 .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                     this.open = *open;
                     if *open {
                         this.menu.update(cx, |menu, cx| {
-                            menu.highlighted = 0;
-                            menu.input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            menu.selected = if this.trigger_label.is_none() {
+                                Some(this.value.clone())
+                            } else {
+                                None
+                            };
+                            menu.input.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
+                            });
+                            menu.highlighted = menu.initial_highlight(cx);
+                            menu.scroll.scroll_to_item(menu.highlighted);
                         });
                     }
                     cx.notify();
@@ -216,10 +305,14 @@ impl Render for GlassSelect {
                         .compact()
                         .h(px(30.))
                         .px(px(10.))
-                        .rounded_md()
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(palette.divider())
-                        .bg(palette.surface(palette.inset))
+                        .bg(palette.surface(if self.open {
+                            palette.selected
+                        } else {
+                            palette.card
+                        }))
                         .text_size(px(11.))
                         .w_full()
                         .child(
@@ -231,11 +324,85 @@ impl Render for GlassSelect {
                                 .gap(px(8.))
                                 .child(div().flex_1().min_w_0().truncate().child(label))
                                 .child(
-                                    Icon::empty().path(Symbol::ChevronDown.path()).size(px(12.)),
+                                    Icon::empty()
+                                        .path(Symbol::ChevronDown.path())
+                                        .size(px(12.))
+                                        .text_color(rgb(palette.muted)),
                                 ),
                         ),
                 )
                 .content(move |_, _, _| menu.clone()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui::test]
+    fn action_trigger_opens_menu_without_executing_and_enter_picks(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut select = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                GlassSelect::new(
+                    vec![SelectOption {
+                        label: "Copy Password".into(),
+                        value: "0".into(),
+                    }],
+                    String::new(),
+                    window,
+                    cx,
+                )
+                .action_menu("Actions ⌘K")
+            });
+            select = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let select = select.unwrap();
+        cx.simulate_click(gpui::point(px(20.), px(15.)), Default::default());
+        cx.update(|_, cx| {
+            assert!(select.read(cx).is_open());
+            assert_eq!(select.read(cx).value(), "");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|_, cx| {
+            assert!(!select.read(cx).is_open());
+            assert_eq!(select.read(cx).value(), "0");
+        });
+        select.update_in(cx, |select, window, cx| select.open_menu(window, cx));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert!(!select.read(cx).is_open()));
+    }
+    #[gpui::test]
+    fn reopening_select_highlights_its_current_value(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut select = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                GlassSelect::new(
+                    vec![
+                        SelectOption {
+                            label: "All Logins".into(),
+                            value: "all".into(),
+                        },
+                        SelectOption {
+                            label: "Favorites".into(),
+                            value: "favorites".into(),
+                        },
+                    ],
+                    "favorites".into(),
+                    window,
+                    cx,
+                )
+            });
+            select = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let select = select.unwrap();
+        cx.simulate_click(gpui::point(px(20.), px(15.)), Default::default());
+        cx.update(|_, cx| assert_eq!(select.read(cx).menu.read(cx).highlighted, 1));
+        cx.simulate_keystrokes("enter");
+        cx.update(|_, cx| assert_eq!(select.read(cx).value(), "favorites"));
     }
 }
