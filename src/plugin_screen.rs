@@ -275,9 +275,6 @@ impl PluginScreen {
             cx.notify();
             return;
         }
-        if self.sensitive {
-            crate::clipboard::clear_secret();
-        }
         self.revealed = None;
         self.reveal_timer = None;
         self.action_menu = None;
@@ -434,7 +431,7 @@ impl PluginScreen {
                                     "Password hidden again after 15 seconds".into()
                                 } else {
                                     match crate::clipboard::write_secret(&text, cx) {
-                                        Ok(()) => "Copied · clears in 30 seconds".into(),
+                                        Ok(()) => "Copied · clears within 30 seconds".into(),
                                         Err(_) => {
                                             "Protected clipboard unavailable. Nothing was copied."
                                                 .into()
@@ -487,13 +484,6 @@ impl PluginScreen {
                 }));
             }
             _ => {}
-        }
-    }
-}
-impl Drop for PluginScreen {
-    fn drop(&mut self) {
-        if self.sensitive {
-            crate::clipboard::clear_secret();
         }
     }
 }
@@ -1419,6 +1409,33 @@ fn markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui::test]
+    fn navigating_and_dropping_a_vault_view_do_not_clear_the_app_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let observation = crate::clipboard::observe_secret_clears();
+        let (_directory, query) =
+            crate::plugins::tests::fixture("", serde_json::json!({"items":[]}));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let screen = cx.new(|cx| PluginScreen::new(query, input, window, cx));
+            screen.update(cx, |screen, cx| {
+                screen.sensitive = true;
+                screen.load(screen.root_query.clone(), None, window, cx);
+            });
+            drop(screen);
+            let select = cx.new(|cx| {
+                crate::ui::select::GlassSelect::new(Vec::new(), String::new(), window, cx)
+            });
+            gpui_component::Root::new(select, window, cx)
+        });
+        cx.update(|_, _| assert_eq!(observation.count(), 0));
+        // Confirm the recorder would catch a clear, without touching a real board.
+        crate::clipboard::clear_secret();
+        assert_eq!(observation.count(), 1);
+    }
+
     #[gpui::test]
     fn arrow_navigation_keeps_plugin_rows_visible(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);

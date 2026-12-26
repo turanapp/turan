@@ -1,6 +1,6 @@
 # Bitwarden security hardening
 
-The 0.3.0 adapter keeps its authentication/session boundary in the native Turan
+The native Rust 0.4.0 adapter keeps its authentication/session boundary in the native Turan
 host. The personal API credential remains in Keychain; opened-vault state and
 session keys are volatile. Official Bitwarden CLI handles vault encryption and
 server communication. No vault cryptography is implemented here.
@@ -16,7 +16,7 @@ server communication. No vault cryptography is implemented here.
 | Clipboard survives lock or process exit | Concealed/transient markers precede text. A cleaner is acknowledged before publication and watches parent EOF and deadline. Only its ownership type/change counter can be cleared. | Named native pasteboard tests for EOF, deadline, activation gap and newer content; SIGKILL test checks both encrypted workspace and a separate synthetic pasteboard. |
 | Secret field can copy normally or retain Undo history | Copy/Cut action capture applies to secret/password inputs. Clearing replaces the entity and its subscriptions. | GPUI behavior test simulates input, selection, Copy/Cut, clearing, Undo and Redo using its mock clipboard. |
 | Unverified enterprise policy | All accounts with organization memberships are refused. Restored sessions sync and recheck membership before use; re-prompt and organization items are denied directly too. | Organizational denial, re-prompt refusal and restored-state tests. |
-| Runtime/environment substitution | Explicit absolute CLI and Node paths with ownership/mode checks. System Python runs isolated. No shell wrappers or inherited loader/proxy/Node/Bitwarden overrides; CLI HOME/TMP/cache are inside encrypted storage. | Argument/environment and executable-path tests; full synthetic child-process round trip. Publisher authenticity remains an installation responsibility. |
+| Runtime/environment substitution | Explicit absolute CLI and Node paths with ownership/mode checks. The plugin is a native Rust executable with no Python runtime. No shell wrappers or inherited loader/proxy/Node/Bitwarden overrides; CLI HOME/TMP/cache are inside encrypted storage. | Argument/environment and executable-path tests; full synthetic child-process round trip. Publisher authenticity remains an installation responsibility. |
 
 Errors and cancellation of authentication or mutations revoke the session.
 Manifest-declared read-only view/search requests and secure-copy requests preserve
@@ -41,7 +41,7 @@ before using its offline mode on a fresh machine. Native tests require a macOS
 user session with DiskImages, Keychain and pasteboard services available. The
 ordinary unit suite does not attempt these OS operations.
 
-The ten explicitly selected integration scenarios cover:
+The explicitly selected integration scenarios cover:
 
 1. Real Keychain create/read/scoped lookup/delete, using an isolated test service.
 2. Local NSWorkspace notification delivery, without actually sleeping the Mac.
@@ -50,7 +50,7 @@ The ten explicitly selected integration scenarios cover:
 5. An actual encrypted image: permissions, ciphertext, wrong-key refusal, cleanup.
 6. SIGKILL of a synthetic host process: both image and private pasteboard cleanup.
 7. Killing the image helper: liveness rejection and parent fallback cleanup.
-8. Real Python/CLI child processes, native memory sessions and encrypted workspaces:
+8. Real native Rust/CLI child processes, native memory sessions and encrypted workspaces:
    unlock, list, masked detail, current-password fetch, edit/preserve fields,
    create, trash and lock, all backed by a synthetic local CLI/server fixture.
 
@@ -105,3 +105,32 @@ lock, system lock/sleep, settings changes and process exit discard it; the exist
 EOF guardian remains active. No plaintext or Keychain session cache is introduced.
 The synthetic vault round trip asserts mount reuse, empty work directories after
 copy, and preservation of the original session after cancelled read-only requests.
+
+
+The Bitwarden source checkout uses Cargo for build, unit/process tests and release
+packaging. Its synthetic CLI fixture is also Rust, feature-gated and excluded from
+release packages. Host acceptance tests copy these native executables rather than
+running Python adapters or Python CLI stubs. The generic plugin-protocol tutorial
+can still demonstrate Python; it is not a Bitwarden runtime or test dependency.
+
+
+Protected clipboard ownership belongs to the application, not the plugin view.
+Dismissing the launcher or navigating ordinary vault pages does not erase the
+copied value before it can be pasted into another application. The independent
+cleaner still enforces the shorter of 30 seconds and the vault deadline. A
+password-free authorization lease is swept for session-generation/OS-epoch
+revocation, so disabling/reloading the plugin, manual/system lock, expiry and app
+exit still clear Turan's owned secret entry without erasing newer clipboard data.
+A GPUI regression test intercepts clear requests to verify navigation/view drop
+never clears the real clipboard; isolated native-board tests verify paste-readable
+synthetic text before the deadline and cleanup afterward.
+
+
+Missing or unusable CLI/Node dependencies are checked before requesting a master
+password or preparing the CLI workspace. The plugin returns a normal setup screen
+with official installation links, configuration instructions and a retry action.
+No installation command is executed. A secure-copy request still fails closed,
+and a missing dependency never restores a vault session. A native host protocol
+test verifies this setup screen is accepted rather than becoming a generic
+secure-response error; process tests cover missing Node, unsafe CLI permissions
+and recovery after installing the configured executable.

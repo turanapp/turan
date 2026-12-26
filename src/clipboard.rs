@@ -493,12 +493,53 @@ mod tests {
 static SECRET_GUARD: std::sync::OnceLock<
     std::sync::Mutex<Option<crate::plugin_scratch::Guardian>>,
 > = std::sync::OnceLock::new();
+static SECRET_AUTHORIZATION: std::sync::OnceLock<
+    std::sync::Mutex<Option<crate::plugin_security::SecretValidity>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! { static CLEAR_OBSERVER: std::cell::RefCell<Option<std::rc::Rc<std::cell::Cell<usize>>>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
+pub struct ClearObservation(std::rc::Rc<std::cell::Cell<usize>>);
+#[cfg(test)]
+impl ClearObservation {
+    pub fn count(&self) -> usize {
+        self.0.get()
+    }
+}
+#[cfg(test)]
+impl Drop for ClearObservation {
+    fn drop(&mut self) {
+        CLEAR_OBSERVER.with(|o| o.borrow_mut().take());
+    }
+}
+#[cfg(test)]
+pub fn observe_secret_clears() -> ClearObservation {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    CLEAR_OBSERVER.with(|o| {
+        assert!(o.borrow().is_none());
+        *o.borrow_mut() = Some(count.clone());
+    });
+    ClearObservation(count)
+}
+
 static SECRET_CHANGE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
 
 fn owned_secret(current: isize, recorded: isize, expected: isize) -> bool {
     expected >= 0 && recorded == expected && current == expected
 }
 pub fn clear_secret() {
+    #[cfg(test)]
+    if CLEAR_OBSERVER.with(|o| {
+        if let Some(count) = o.borrow().as_ref() {
+            count.set(count.get() + 1);
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
     use std::sync::atomic::Ordering;
     let expected = SECRET_CHANGE.load(Ordering::SeqCst);
     clear_secret_at(expected);
@@ -517,6 +558,11 @@ fn clear_secret_at(expected: isize) {
         .compare_exchange(expected, -1, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
+        SECRET_AUTHORIZATION
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .take();
         if let Some(guard) = SECRET_GUARD
             .get_or_init(Default::default)
             .lock()
@@ -596,6 +642,10 @@ pub fn write_secret(
         return Err("Protected clipboard unavailable.".into());
     }
     SECRET_CHANGE.store(count, Ordering::SeqCst);
+    *SECRET_AUTHORIZATION
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap() = Some(secret.validity());
     if let Some(previous) = SECRET_GUARD
         .get_or_init(Default::default)
         .lock()
@@ -619,7 +669,13 @@ pub fn sweep_secret_guardian() {
         .unwrap()
         .as_mut()
         .is_some_and(|guard| !guard.healthy());
-    if failed {
+    let revoked = SECRET_AUTHORIZATION
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|authorization| !authorization.valid());
+    if failed || revoked {
         clear_secret();
     }
 }
@@ -771,14 +827,22 @@ mod secret_tests {
             guard
                 .activate_clipboard(
                     count,
-                    now + if timeout { 100 } else { 30000 },
-                    Duration::from_millis(if timeout { 100 } else { 30000 }),
+                    now + if timeout { 350 } else { 30000 },
+                    Duration::from_millis(if timeout { 350 } else { 30000 }),
                 )
                 .unwrap();
             if !timeout {
                 drop(guard);
             } else {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(
+                    board
+                        .stringForType(&NSString::from_str("public.utf8-plain-text"))
+                        .unwrap()
+                        .to_string(),
+                    "SYNTHETIC_CLIPBOARD_TOKEN"
+                );
+                std::thread::sleep(Duration::from_millis(350));
                 drop(guard);
             }
             assert!(

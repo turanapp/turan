@@ -2534,6 +2534,47 @@ pub(crate) mod tests {
         };
         assert!(query.locks_session());
     }
+    fn install_native_bitwarden_fixture(query: &mut PluginQuery, source: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["turan-bitwarden", "synthetic-bw"] {
+            let destination = query.plugin.directory.join(name);
+            fs::copy(source.join("target/debug").join(name), &destination)
+                .expect("build the Rust Bitwarden plugin with --features synthetic-fixtures first");
+            fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        query.plugin.manifest.entrypoint = vec!["./turan-bitwarden".into()];
+    }
+    #[test]
+    #[ignore = "Native plugin fixture; requires TURAN_BITWARDEN_TEST_DIR"]
+    fn native_bitwarden_missing_cli_returns_setup_screen() {
+        crate::plugin_security::install();
+        crate::plugin_security::migration_complete();
+        let source = PathBuf::from(
+            std::env::var_os("TURAN_BITWARDEN_TEST_DIR").expect("set TURAN_BITWARDEN_TEST_DIR"),
+        );
+        let (_root, mut query) = fixture("", json!({}));
+        install_native_bitwarden_fixture(&mut query, &source);
+        query.plugin.manifest.volatile_session = true;
+        query.view_id = Some("vault".into());
+        query.plugin.preferences = serde_json::from_value(json!({"bw_path":query.plugin.directory.join("not-installed-bw"),"timeout_minutes":60.0})).unwrap();
+        let Screen::Detail {
+            title,
+            markdown,
+            actions,
+            reset_navigation,
+            ..
+        } = query.screen(None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("Expected a dependency setup screen");
+        };
+        assert_eq!(title, "Install Bitwarden CLI");
+        assert!(markdown.contains("Turan Settings"));
+        assert!(reset_navigation);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(query.results(actions).unwrap()[1].title, "Check Again");
+        assert!(query.plugin.session.state.lock().unwrap().is_none());
+    }
+
     #[test]
     #[ignore = "Requires macOS encrypted scratch and TURAN_BITWARDEN_TEST_DIR; synthetic account only"]
     fn secure_bitwarden_protocol_round_trip() {
@@ -2544,73 +2585,17 @@ pub(crate) mod tests {
                 .expect("set TURAN_BITWARDEN_TEST_DIR to the Bitwarden plugin source folder"),
         );
         let (_root, mut query) = fixture("", json!({}));
-        fs::copy(
-            source.join("plugin.py"),
-            query.plugin.directory.join("plugin.py"),
-        )
-        .unwrap();
-        query.plugin.manifest.entrypoint = vec![
-            "/usr/bin/python3".into(),
-            "-I".into(),
-            "-B".into(),
-            "plugin.py".into(),
-        ];
+        install_native_bitwarden_fixture(&mut query, &source);
         query.plugin.manifest.volatile_session = true;
         query.plugin.manifest.timeout_ms = 120000;
         let server = query.plugin.directory.join("synthetic-server.json");
         let id = "12345678-1234-1234-1234-123456789012";
         fs::write(&server, serde_json::to_vec(&json!({id:{"id":id,"type":1,"name":"Synthetic Login","revisionDate":"rev1","login":{"username":"synthetic-user","password":"SYNTHETIC_VAULT_PASSWORD","uris":[]},"notes":"preserve-note"}})).unwrap()).unwrap();
-        let fake_cli = query.plugin.directory.join("synthetic-bw");
-        let script = r##"#!/usr/bin/python3 -I
-import base64, json, os, sys
-from pathlib import Path
-args = [value for value in sys.argv[1:] if value != '--nointeraction']
-store = Path(os.environ['BITWARDENCLI_APPDATA_DIR']) / 'data.json'
-server = Path(__SERVER_PATH__)
-data = json.loads(store.read_text()) if store.exists() else {}
-items = json.loads(server.read_text())
-assert not any(secret in sys.argv for secret in ['SYNTHETIC_MASTER_PASSWORD','SYNTHETIC_API_KEY','SYNTHETIC_SESSION'])
-if args[:2] == ['config','server']:
-    data['serverUrl'] = args[2]
-    print(args[2])
-elif args[:2] == ['login','--apikey']:
-    assert os.environ['BW_CLIENTSECRET'] == 'SYNTHETIC_API_KEY'
-    data['accessToken'] = 'SYNTHETIC_AUTH_TOKEN'
-    print('logged in')
-elif args[0] == 'unlock':
-    assert os.environ['TURAN_BW_PASSWORD'] == 'SYNTHETIC_MASTER_PASSWORD'
-    data['encryptedVault'] = 'synthetic-encrypted-state'
-    print('SYNTHETIC_SESSION')
-else:
-    assert os.environ['BW_SESSION'] == 'SYNTHETIC_SESSION'
-    assert 'BW_CLIENTSECRET' not in os.environ and 'TURAN_BW_PASSWORD' not in os.environ
-    if args[0] == 'sync':
-        pass
-    elif args[:2] in [['list','organizations'], ['list','folders']]:
-        print('[]')
-    elif args[:2] == ['list','items']:
-        print(json.dumps(list(items.values())))
-    elif args[:2] == ['get','item']:
-        print(json.dumps(items[args[2]]))
-    elif args[:3] == ['get','template','item']:
-        print(json.dumps({'type':1}))
-    elif args[0] in ['create','edit']:
-        value = json.loads(base64.b64decode(sys.stdin.read()))
-        value['id'] = args[2] if args[0] == 'edit' else '22345678-1234-1234-1234-123456789012'
-        value['revisionDate'] = 'rev2'
-        items[value['id']] = value
-        print(json.dumps(value))
-    elif args[:2] == ['delete','item']:
-        items.pop(args[2])
-    else:
-        sys.exit(2)
-store.write_text(json.dumps(data))
-server.write_text(json.dumps(items))
-"##.replace("__SERVER_PATH__", &serde_json::to_string(&server.to_string_lossy()).unwrap());
-        fs::write(&fake_cli, script).unwrap();
+        let fake_cli = query.plugin.directory.join("synthetic-api-cli");
+        fs::copy(query.plugin.directory.join("synthetic-bw"), &fake_cli).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
-        query.plugin.preferences = serde_json::from_value(json!({"bw_path":fake_cli,"server_url":"https://vault.example","client_id":"user.synthetic","client_secret":"SYNTHETIC_API_KEY","timeout_minutes":5})).unwrap();
+        query.plugin.preferences = serde_json::from_value(json!({"bw_path":fake_cli,"server_url":"https://vault.example","client_id":"user.synthetic","client_secret":"SYNTHETIC_API_KEY","timeout_minutes":5.0})).unwrap();
         query.view_id = Some("vault".into());
         query.plugin.manifest.read_only_views = vec!["vault".into(), "item:".into()];
         query.plugin.manifest.read_only_actions = vec!["search".into()];
@@ -2650,10 +2635,9 @@ server.write_text(json.dumps(items))
         assert_eq!(query.plugin.session.generation(), generation);
         assert!(query.plugin.session.state.lock().unwrap().is_some());
         // Reproduce closing a window after the read has actually started.
-        let plugin_file = query.plugin.directory.join("plugin.py");
-        let original_plugin = fs::read_to_string(&plugin_file).unwrap();
+        let delay_file = query.plugin.directory.join("read-delay");
         let started_file = query.plugin.directory.join("read-started");
-        fs::write(&plugin_file, format!("import time\nfrom pathlib import Path\nPath({}).write_text('started')\ntime.sleep(5)\n{}", serde_json::to_string(&started_file.to_string_lossy()).unwrap(), original_plugin)).unwrap();
+        fs::write(&delay_file, "delay").unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancelled.clone();
         let worker_query = query.clone();
@@ -2665,7 +2649,7 @@ server.write_text(json.dumps(items))
         assert!(started_file.exists());
         cancelled.store(true, Ordering::SeqCst);
         assert!(worker.join().unwrap().is_err());
-        fs::write(&plugin_file, original_plugin).unwrap();
+        fs::remove_file(&delay_file).unwrap();
         assert_eq!(query.plugin.session.generation(), generation);
         assert!(query.plugin.session.state.lock().unwrap().is_some());
         let detail_query = query.clone().with_view_id(format!("item:{id}"));
@@ -2793,51 +2777,15 @@ server.write_text(json.dumps(items))
             std::env::var_os("TURAN_BITWARDEN_TEST_DIR").expect("set TURAN_BITWARDEN_TEST_DIR"),
         );
         let (root, mut query) = fixture("", json!({}));
-        fs::copy(
-            source.join("plugin.py"),
-            query.plugin.directory.join("plugin.py"),
-        )
-        .unwrap();
-        query.plugin.manifest.entrypoint = vec![
-            "/usr/bin/python3".into(),
-            "-I".into(),
-            "-B".into(),
-            "plugin.py".into(),
-        ];
+        install_native_bitwarden_fixture(&mut query, &source);
         query.plugin.manifest.volatile_session = true;
         query.plugin.manifest.interactive_auth = true;
         query.plugin.manifest.timeout_ms = 120000;
         let cli = query.plugin.directory.join("synthetic-email-cli");
-        fs::write(&cli, r##"#!/usr/bin/python3 -I
-import json, os, sys
-from pathlib import Path
-args = [arg for arg in sys.argv[1:] if arg != '--nointeraction']
-state = Path(os.environ['BITWARDENCLI_APPDATA_DIR']) / 'data.json'
-data = json.loads(state.read_text()) if state.exists() else {}
-assert not any(secret in sys.argv for secret in ['synthetic@example.test','SYNTHETIC_MASTER','111111','222222'])
-if args[:2] == ['config','server']:
-    data['serverUrl'] = args[2]
-    print(args[2])
-elif args[0] == 'login':
-    assert os.environ['TURAN_BW_PASSWORD'] == 'SYNTHETIC_MASTER'
-    assert 'BW_CLIENTID' not in os.environ and 'BW_CLIENTSECRET' not in os.environ
-    sys.stderr.write('Email address:'); sys.stderr.flush()
-    assert sys.stdin.readline().strip() == 'synthetic@example.test'
-    sys.stderr.write('Two-step login code:'); sys.stderr.flush()
-    assert sys.stdin.readline().strip() == '111111'
-    sys.stderr.write('New device verification required. Enter OTP sent to login email:'); sys.stderr.flush()
-    assert sys.stdin.readline().strip() == '222222'
-    data['accessToken'] = 'SYNTHETIC_EMAIL_AUTH_TOKEN'
-    print('SYNTHETIC_EMAIL_SESSION')
-else:
-    assert os.environ['BW_SESSION'] == 'SYNTHETIC_EMAIL_SESSION'
-    assert data['serverUrl'] == 'https://vault.bitwarden.eu'
-    if args[0] == 'list': print('[]')
-state.write_text(json.dumps(data))
-"##).unwrap();
+        fs::copy(query.plugin.directory.join("synthetic-bw"), &cli).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-        query.plugin.preferences = serde_json::from_value(json!({"auth_mode":"password","bw_path":cli,"server_url":"https://vault.bitwarden.com","timeout_minutes":5})).unwrap();
+        query.plugin.preferences = serde_json::from_value(json!({"auth_mode":"password","bw_path":cli,"server_url":"https://vault.bitwarden.com","timeout_minutes":5.0})).unwrap();
         let values = serde_json::from_value(json!({"server":"https://vault.bitwarden.eu","email":"synthetic@example.test","password":"SYNTHETIC_MASTER","method":"0"})).unwrap();
         (root, query, values)
     }

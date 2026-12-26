@@ -388,6 +388,27 @@ pub fn install() {
     OBSERVED.store(true, Ordering::SeqCst);
 }
 
+/// Authorization metadata only; never retains the copied password.
+#[derive(Clone)]
+pub struct SecretValidity {
+    epoch: u64,
+    deadline: Instant,
+    lease: Option<(Weak<Session>, u64)>,
+}
+impl SecretValidity {
+    pub fn valid(&self) -> bool {
+        self.valid_at(Instant::now(), epoch(), locked())
+    }
+    fn valid_at(&self, now: Instant, epoch: u64, locked: bool) -> bool {
+        self.epoch == epoch
+            && !locked
+            && now < self.deadline
+            && self.lease.as_ref().is_none_or(|(s, generation)| {
+                s.upgrade().is_some_and(|s| s.generation() == *generation)
+            })
+    }
+}
+
 #[derive(Clone)]
 pub struct GrantedSecret {
     pub text: Secret,
@@ -407,13 +428,15 @@ impl GrantedSecret {
     pub fn valid(&self) -> bool {
         self.valid_at(Instant::now(), epoch(), locked())
     }
+    pub fn validity(&self) -> SecretValidity {
+        SecretValidity {
+            epoch: self.epoch,
+            deadline: self.deadline,
+            lease: self.lease.clone(),
+        }
+    }
     fn valid_at(&self, now: Instant, epoch: u64, locked: bool) -> bool {
-        self.epoch == epoch
-            && !locked
-            && now < self.deadline
-            && self.lease.as_ref().is_none_or(|(s, generation)| {
-                s.upgrade().is_some_and(|s| s.generation() == *generation)
-            })
+        self.validity().valid_at(now, epoch, locked)
     }
     pub fn remaining(&self, max: Duration) -> Duration {
         self.deadline
@@ -613,6 +636,25 @@ mod tests {
         assert!(!grant.valid_at(now + Duration::from_secs(5), 19, false));
         session.invalidate();
         assert!(!grant.valid_at(now, 19, false));
+    }
+    #[test]
+    fn clipboard_authorization_outlives_the_view_grant_but_not_revocation_or_expiry() {
+        let session = Arc::new(Session::default());
+        let now = Instant::now();
+        let grant = GrantedSecret {
+            text: Secret("synthetic-password".into()),
+            epoch: 19,
+            deadline: now + Duration::from_secs(30),
+            lease: Some((Arc::downgrade(&session), 0)),
+        };
+        let authorization = grant.validity();
+        drop(grant);
+        assert!(authorization.valid_at(now + Duration::from_secs(1), 19, false));
+        assert!(!authorization.valid_at(now, 19, true));
+        assert!(!authorization.valid_at(now, 20, false));
+        assert!(!authorization.valid_at(now + Duration::from_secs(30), 19, false));
+        session.invalidate();
+        assert!(!authorization.valid_at(now, 19, false));
     }
     #[test]
     fn empty_response_erases_the_session() {

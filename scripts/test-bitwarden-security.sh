@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 : "${TURAN_BITWARDEN_TEST_DIR:?Set an absolute path to the bitwarden-plugin source folder (synthetic tests only)}"
-test -f "$TURAN_BITWARDEN_TEST_DIR/plugin.py"
+test -f "$TURAN_BITWARDEN_TEST_DIR/Cargo.toml"
+cargo build --offline --locked --manifest-path "$TURAN_BITWARDEN_TEST_DIR/Cargo.toml" --features synthetic-fixtures
+cargo test --offline --locked --manifest-path "$TURAN_BITWARDEN_TEST_DIR/Cargo.toml" --features synthetic-fixtures
 script_project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$script_project_dir"
 cargo build --offline
 cargo test --offline
-python3 -B -m unittest discover -s "$TURAN_BITWARDEN_TEST_DIR" -v
 cargo test --offline native_ -- --ignored --test-threads=1
 cargo test --offline plugin_scratch::tests::encrypted_round_trip -- --ignored --exact
 cargo test --offline plugin_scratch::guardian_tests::guardian_cleans_up_after_host_sigkill -- --ignored --exact
