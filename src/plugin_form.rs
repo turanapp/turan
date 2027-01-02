@@ -184,6 +184,7 @@ pub struct PluginForm {
     selects: Vec<(String, Entity<crate::ui::select::GlassSelect>)>,
     label: String,
     compact: bool,
+    external_submit: bool,
     error: Option<String>,
     cleared_secrets: HashSet<String>,
     _subscriptions: Vec<Subscription>,
@@ -265,6 +266,7 @@ impl PluginForm {
             selects,
             label,
             compact: false,
+            external_submit: false,
             error: None,
             cleared_secrets: HashSet::new(),
             _subscriptions: subscriptions,
@@ -274,6 +276,14 @@ impl PluginForm {
     pub fn compact(mut self) -> Self {
         self.compact = true;
         self
+    }
+    /// Settings embed fields in an accordion and keep their actions outside the scroll area.
+    pub fn with_external_submit(mut self) -> Self {
+        self.external_submit = true;
+        self
+    }
+    pub fn validation_error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
     pub fn has_open_select(&self, cx: &gpui::App) -> bool {
         self.selects
@@ -349,6 +359,9 @@ impl Render for PluginForm {
             .flex()
             .text_size(px(12.))
             .line_height(px(18.))
+            .when(self.external_submit, |form| {
+                form.w_full().min_w_0().flex_shrink_0()
+            })
             .when(!self.compact, |form| form.flex_col())
             .when(self.compact, |form| {
                 form.flex_row().justify_end().items_center().min_h(px(30.))
@@ -465,28 +478,30 @@ impl Render for PluginForm {
             .when_some(self.error.clone(), |panel, error| {
                 panel.child(div().text_color(gpui::rgb(palette.error)).child(error))
             })
-            .child(
-                div()
-                    .id("submit-plugin-form")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(10.))
-                    .py(px(if self.compact { 3. } else { 6. }))
-                    .rounded(px(6.))
-                    .text_size(px(if self.compact { 11. } else { 12. }))
-                    .when(!self.compact, |button| {
-                        button.bg(palette.surface(palette.button))
-                    })
-                    .hover(|button| button.bg(palette.surface(palette.hover)))
-                    .cursor_pointer()
-                    .child(if self.compact {
-                        format!("{} ↵", self.label)
-                    } else {
-                        self.label.clone()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-            )
+            .when(!self.external_submit, |form| {
+                form.child(
+                    div()
+                        .id("submit-plugin-form")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(10.))
+                        .py(px(if self.compact { 3. } else { 6. }))
+                        .rounded(px(6.))
+                        .text_size(px(if self.compact { 11. } else { 12. }))
+                        .when(!self.compact, |button| {
+                            button.bg(palette.surface(palette.button))
+                        })
+                        .hover(|button| button.bg(palette.surface(palette.hover)))
+                        .cursor_pointer()
+                        .child(if self.compact {
+                            format!("{} ↵", self.label)
+                        } else {
+                            self.label.clone()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                )
+            })
     }
 }
 

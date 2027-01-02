@@ -21,6 +21,7 @@ mod menu_bar;
 mod notes;
 mod performance;
 mod performance_apps;
+mod plugin_device;
 mod plugin_form;
 mod plugin_install;
 mod plugin_scratch;

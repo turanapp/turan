@@ -63,6 +63,10 @@ pub struct Manifest {
     pub read_only_actions: Vec<String>,
     #[serde(default)]
     pub reuse_encrypted_scratch: bool,
+    #[serde(default)]
+    pub memory_only_session: bool,
+    #[serde(default)]
+    pub remember_device: bool,
 }
 
 fn default_timeout() -> u64 {
@@ -361,6 +365,14 @@ fn required_text(value: &str, max: usize) -> bool {
 
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     crate::plugin_form::validate_fields(&manifest.preferences)?;
+    if (manifest.memory_only_session || manifest.remember_device) && !manifest.volatile_session {
+        return Err(
+            "Memory-only sessions and device credentials require volatile sessions.".into(),
+        );
+    }
+    if manifest.remember_device && !manifest.interactive_auth {
+        return Err("Device credentials require interactive authentication.".into());
+    }
     if manifest.interactive_auth && !manifest.volatile_session {
         return Err("Interactive authentication requires volatile sessions.".into());
     }
@@ -617,10 +629,20 @@ struct Request<'a> {
     values: Option<&'a serde_json::Map<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<crate::plugin_security::Secret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<crate::plugin_security::Secret>,
     #[serde(skip)]
     security_epoch: u64,
     #[serde(skip)]
     security_generation: u64,
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        self.preferences
+            .values_mut()
+            .for_each(crate::plugin_security::wipe_json);
+    }
 }
 
 #[derive(Deserialize)]
@@ -855,6 +877,7 @@ impl PluginQuery {
             view_id: self.view_id.as_deref(),
             values,
             session: None,
+            device: None,
             security_epoch,
             security_generation,
         })
@@ -1105,8 +1128,11 @@ impl PluginQuery {
                     > = Arc::new(move || {
                         let epoch = crate::plugin_security::epoch();
                         let request = invocation.request("secure_copy", Some(&action_id), None)?;
-                        let bytes =
-                            run_process(&invocation.plugin, &request, &AtomicBool::new(false))?;
+                        let bytes = zeroize::Zeroizing::new(run_process(
+                            &invocation.plugin,
+                            &request,
+                            &AtomicBool::new(false),
+                        )?);
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
                         struct Secret {
@@ -1345,6 +1371,30 @@ fn run_process(
         effective.session = plugin.session.read(&mut state);
         let is_unlock = request.kind == "submit" && request.action_id == Some("unlock");
         let prior_deadline = crate::plugin_security::Session::deadline(&state);
+        let forget_device = request.kind == "submit" && request.action_id == Some("forget_device");
+        let device_context = if plugin.manifest.remember_device
+            && (is_unlock || forget_device)
+            && request
+                .preferences
+                .get("auth_mode")
+                .and_then(serde_json::Value::as_str)
+                != Some("api")
+        {
+            let values = request.values.ok_or("Missing device account.")?;
+            let (context, payload) = crate::plugin_device::Context::prepare(
+                &crate::plugin_secrets::Keychain,
+                &plugin.manifest.id,
+                &plugin.directory,
+                values,
+                &request.preferences,
+                forget_device,
+            )?;
+            effective.device = Some(payload);
+            Some(context)
+        } else {
+            None
+        };
+
         // Consume the snapshot before calling untrusted code; errors cannot
         // resurrect an earlier session. Only a validated response restores it.
         if !read_only_request(plugin, request) {
@@ -1362,8 +1412,12 @@ fn run_process(
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Envelope {
-            response: serde_json::Value,
+            response: crate::plugin_security::JsonSecret,
             session: Option<crate::plugin_security::Update>,
+            #[serde(default)]
+            device_token: Option<crate::plugin_security::Secret>,
+            #[serde(default)]
+            device_token_rejected: bool,
         }
         let envelope: Envelope =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid secure plugin response.")?;
@@ -1379,6 +1433,12 @@ fn run_process(
         if response.len() > MAX_OUTPUT {
             return Err("Secure plugin response exceeds limit.".into());
         }
+        let unlocked = is_unlock && envelope.session.is_some();
+        if device_context.is_none()
+            && (envelope.device_token.is_some() || envelope.device_token_rejected)
+        {
+            return Err("Unexpected device credential update.".into());
+        }
         plugin.session.commit(
             &mut state,
             envelope.session,
@@ -1388,6 +1448,40 @@ fn run_process(
             generation,
             epoch,
         )?;
+        if let Some(context) = device_context {
+            if cancel.load(Ordering::SeqCst)
+                || crate::plugin_security::epoch() != epoch
+                || crate::plugin_security::locked()
+                || (unlocked && plugin.session.generation() != generation)
+            {
+                plugin.session.invalidate();
+                return Err("Device credential update was invalidated.".into());
+            }
+            if let Err(error) = context.finish(
+                &crate::plugin_secrets::Keychain,
+                &plugin.manifest.id,
+                &plugin.directory,
+                envelope.device_token,
+                envelope.device_token_rejected,
+                unlocked,
+            ) {
+                plugin.session.invalidate();
+                return Err(error);
+            }
+            if cancel.load(Ordering::SeqCst)
+                || crate::plugin_security::epoch() != epoch
+                || crate::plugin_security::locked()
+                || (unlocked && plugin.session.generation() != generation)
+            {
+                context.revoke(
+                    &crate::plugin_secrets::Keychain,
+                    &plugin.manifest.id,
+                    &plugin.directory,
+                )?;
+                plugin.session.invalidate();
+                return Err("Device credential update was invalidated.".into());
+            }
+        }
         Ok(response)
     };
     operation().map_err(|mut error| {
@@ -1439,6 +1533,7 @@ fn run_process_inner(
     // This guard outlives Process: kill the process group before removing its
     // private scratch files, including on cancellation and timeouts.
     let encrypted = plugin.manifest.volatile_session
+        && !plugin.manifest.memory_only_session
         && (request.session.is_some()
             || (request.kind == "submit" && request.action_id == Some("unlock")));
     let mut scratch = crate::plugin_scratch::Lease::new(
@@ -1496,6 +1591,7 @@ fn run_process_inner(
         && request.action_id == Some("unlock");
     let _auth_cleanup =
         interactive.then(|| crate::plugin_security::AuthCleanup(plugin.session.clone()));
+    let mut device_rejection_seen = false;
     let mut auth_reply: Option<std::sync::mpsc::Receiver<crate::plugin_security::Secret>> = None;
     let mut written = 0;
     let mut output = zeroize::Zeroizing::new(Vec::new());
@@ -1553,7 +1649,30 @@ fn run_process_inner(
                 struct Challenge {
                     turan_auth_challenge: crate::plugin_security::AuthKind,
                 }
-                if let Ok(challenge) = serde_json::from_slice::<Challenge>(&output[..end]) {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct DeviceRejected {
+                    turan_device_token_rejected: bool,
+                }
+                if let Ok(rejection) = serde_json::from_slice::<DeviceRejected>(&output[..end]) {
+                    if !rejection.turan_device_token_rejected
+                        || device_rejection_seen
+                        || !plugin.manifest.remember_device
+                        || request.device.is_none()
+                        || end > 1024
+                    {
+                        return Err("Invalid device credential rejection frame.".into());
+                    }
+                    crate::plugin_device::Context::clear_for_request(
+                        &crate::plugin_secrets::Keychain,
+                        &plugin.manifest.id,
+                        &plugin.directory,
+                        request.values.ok_or("Missing device account.")?,
+                        &request.preferences,
+                    )?;
+                    device_rejection_seen = true;
+                    output.drain(..=end);
+                } else if let Ok(challenge) = serde_json::from_slice::<Challenge>(&output[..end]) {
                     if auth_reply.is_some() || end > 1024 {
                         return Err("Invalid authentication challenge stream.".into());
                     }
@@ -2145,6 +2264,7 @@ pub(crate) mod tests {
             view_id: None,
             values: None,
             session: None,
+            device: None,
             security_epoch: 0,
             security_generation: 0,
             preferences: serde_json::from_value(json!({"api_key":"fake-redacted-secret"})).unwrap(),
@@ -2536,178 +2656,125 @@ pub(crate) mod tests {
     }
     fn install_native_bitwarden_fixture(query: &mut PluginQuery, source: &Path) {
         use std::os::unix::fs::PermissionsExt;
-        for name in ["turan-bitwarden", "synthetic-bw"] {
+        // Match the managed-install layout inside this fixture's temporary root.
+        // This gives the child its own TURAN_PLUGIN_DATA_DIR rather than allowing
+        // remembered-email writes to fall back to the real user's HOME.
+        let sandbox = query.plugin.directory.join("native-test");
+        let plugins = sandbox.join("plugins");
+        let directory = plugins.join("bitwarden");
+        for path in [&sandbox, &plugins, &directory] {
+            fs::create_dir_all(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(directory.join(".turan-install.json"), b"{}").unwrap();
+        query.plugin.directory = directory;
+        for name in ["turan-bitwarden"] {
             let destination = query.plugin.directory.join(name);
             fs::copy(source.join("target/debug").join(name), &destination)
                 .expect("build the Rust Bitwarden plugin with --features synthetic-fixtures first");
             fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        query.plugin.manifest.entrypoint = vec!["./turan-bitwarden".into()];
+        query.plugin.manifest.entrypoint =
+            vec!["./turan-bitwarden".into(), "--synthetic-api-fixture".into()];
     }
-    #[test]
-    #[ignore = "Native plugin fixture; requires TURAN_BITWARDEN_TEST_DIR"]
-    fn native_bitwarden_missing_cli_returns_setup_screen() {
-        crate::plugin_security::install();
-        crate::plugin_security::migration_complete();
-        let source = PathBuf::from(
-            std::env::var_os("TURAN_BITWARDEN_TEST_DIR").expect("set TURAN_BITWARDEN_TEST_DIR"),
-        );
-        let (_root, mut query) = fixture("", json!({}));
-        install_native_bitwarden_fixture(&mut query, &source);
-        query.plugin.manifest.volatile_session = true;
-        query.view_id = Some("vault".into());
-        query.plugin.preferences = serde_json::from_value(json!({"bw_path":query.plugin.directory.join("not-installed-bw"),"timeout_minutes":60.0})).unwrap();
-        let Screen::Detail {
-            title,
-            markdown,
-            actions,
-            reset_navigation,
-            ..
-        } = query.screen(None, &AtomicBool::new(false)).unwrap()
-        else {
-            panic!("Expected a dependency setup screen");
-        };
-        assert_eq!(title, "Install Bitwarden CLI");
-        assert!(markdown.contains("Turan Settings"));
-        assert!(reset_navigation);
-        assert_eq!(actions.len(), 2);
-        assert_eq!(query.results(actions).unwrap()[1].title, "Check Again");
-        assert!(query.plugin.session.state.lock().unwrap().is_none());
-    }
-
-    #[test]
-    #[ignore = "Requires macOS encrypted scratch and TURAN_BITWARDEN_TEST_DIR; synthetic account only"]
-    fn secure_bitwarden_protocol_round_trip() {
-        crate::plugin_security::install();
-        crate::plugin_security::migration_complete();
-        let source = PathBuf::from(
-            std::env::var_os("TURAN_BITWARDEN_TEST_DIR")
-                .expect("set TURAN_BITWARDEN_TEST_DIR to the Bitwarden plugin source folder"),
-        );
-        let (_root, mut query) = fixture("", json!({}));
-        install_native_bitwarden_fixture(&mut query, &source);
-        query.plugin.manifest.volatile_session = true;
-        query.plugin.manifest.timeout_ms = 120000;
-        let server = query.plugin.directory.join("synthetic-server.json");
-        let id = "12345678-1234-1234-1234-123456789012";
-        fs::write(&server, serde_json::to_vec(&json!({id:{"id":id,"type":1,"name":"Synthetic Login","revisionDate":"rev1","login":{"username":"synthetic-user","password":"SYNTHETIC_VAULT_PASSWORD","uris":[]},"notes":"preserve-note"}})).unwrap()).unwrap();
-        let fake_cli = query.plugin.directory.join("synthetic-api-cli");
-        fs::copy(query.plugin.directory.join("synthetic-bw"), &fake_cli).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
-        query.plugin.preferences = serde_json::from_value(json!({"bw_path":fake_cli,"server_url":"https://vault.example","client_id":"user.synthetic","client_secret":"SYNTHETIC_API_KEY","timeout_minutes":5.0})).unwrap();
-        query.view_id = Some("vault".into());
-        query.plugin.manifest.read_only_views = vec!["vault".into(), "item:".into()];
-        query.plugin.manifest.read_only_actions = vec!["search".into()];
-        query.plugin.manifest.reuse_encrypted_scratch = true;
-        let unlock =
-            serde_json::from_value(json!({"password":"SYNTHETIC_MASTER_PASSWORD"})).unwrap();
-        let screen = query
-            .screen(Some(("unlock", &unlock)), &AtomicBool::new(false))
-            .unwrap();
-        assert!(matches!(screen, Screen::Search { .. }));
-        let state = query.plugin.session.state.lock().unwrap();
-        let private = &state.as_ref().unwrap().data.0;
-        assert!(private.contains("SYNTHETIC_AUTH_TOKEN"));
-        assert!(!private.contains("SYNTHETIC_MASTER_PASSWORD"));
-        assert!(!private.contains("SYNTHETIC_API_KEY"));
-        drop(state);
-        let generation = query.plugin.session.generation();
-        assert!(!query.execute(&AtomicBool::new(false)).unwrap().is_empty());
-        assert_eq!(query.plugin.session.generation(), generation);
-        assert!(query.plugin.session.state.lock().unwrap().is_some());
-        // Cancelling launcher discovery must also leave the vault unlocked.
-        assert!(query.execute(&AtomicBool::new(true)).is_err());
-        assert_eq!(query.plugin.session.generation(), generation);
-        assert!(query.plugin.session.state.lock().unwrap().is_some());
-        let mount = query
-            .plugin
-            .session
-            .scratch
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .2
-            .path()
-            .to_owned();
-        assert!(query.screen(None, &AtomicBool::new(true)).is_err());
-        assert_eq!(query.plugin.session.generation(), generation);
-        assert!(query.plugin.session.state.lock().unwrap().is_some());
-        // Reproduce closing a window after the read has actually started.
-        let delay_file = query.plugin.directory.join("read-delay");
-        let started_file = query.plugin.directory.join("read-started");
-        fs::write(&delay_file, "delay").unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancelled.clone();
-        let worker_query = query.clone();
-        let worker = std::thread::spawn(move || worker_query.screen(None, &worker_cancel));
-        let wait_until = Instant::now() + Duration::from_secs(10);
-        while !started_file.exists() && Instant::now() < wait_until {
+    fn login_native_fixture(
+        query: &PluginQuery,
+        values: serde_json::Map<String, serde_json::Value>,
+    ) -> (Screen, Vec<u8>) {
+        let worker = query.clone();
+        let task = std::thread::spawn(move || {
+            worker.screen(Some(("unlock", &values)), &AtomicBool::new(false))
+        });
+        let mut answered = Vec::new();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !task.is_finished() && Instant::now() < until {
+            if let Some(info) = query.auth_info() {
+                let (kind, code) = match info.kind {
+                    crate::plugin_security::AuthKind::TwoFactor => (1, "111111"),
+                    crate::plugin_security::AuthKind::DeviceVerification => (2, "222222"),
+                };
+                query.answer_auth(info.id, code.into()).unwrap();
+                answered.push(kind);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(started_file.exists());
-        cancelled.store(true, Ordering::SeqCst);
-        assert!(worker.join().unwrap().is_err());
-        fs::remove_file(&delay_file).unwrap();
-        assert_eq!(query.plugin.session.generation(), generation);
-        assert!(query.plugin.session.state.lock().unwrap().is_some());
-        let detail_query = query.clone().with_view_id(format!("item:{id}"));
-        let Screen::Detail {
-            markdown, actions, ..
-        } = detail_query.screen(None, &AtomicBool::new(false)).unwrap()
-        else {
-            panic!("expected detail");
-        };
-        assert!(!markdown.contains("SYNTHETIC_VAULT_PASSWORD"));
-        let results = detail_query.results(actions).unwrap();
-        let ResultAction::SecureCopy(fetch) = &results[0].action else {
-            panic!("expected secure fetch");
-        };
-        let copy_started = Instant::now();
-        let grant = fetch().unwrap();
-        eprintln!(
-            "Synthetic secure copy: {} ms",
-            copy_started.elapsed().as_millis()
-        );
-        assert_eq!(grant.text.0, "SYNTHETIC_VAULT_PASSWORD");
-        assert!(grant.valid());
-        assert_eq!(
-            query
+        if !task.is_finished() {
+            query.invalidate_session();
+        }
+        (task.join().unwrap().unwrap(), answered)
+    }
+    #[test]
+    #[ignore = "Native direct API and isolated Keychain fixture; requires TURAN_BITWARDEN_TEST_DIR"]
+    fn secure_bitwarden_protocol_round_trip() {
+        let (root, query, mut values) = email_auth_fixture();
+        values.insert("remember_device".into(), json!(true));
+        let (screen, answered) = login_native_fixture(&query, values.clone());
+        assert!(matches!(screen, Screen::Search { .. }));
+        assert_eq!(answered, vec![1, 2]);
+        assert!(query.plugin.session.scratch.lock().unwrap().is_none());
+        assert!(
+            !query
                 .plugin
                 .session
-                .scratch
+                .state
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .2
-                .path(),
-            mount
+                .data
+                .0
+                .contains("SYNTHETIC_MASTER")
         );
-        assert!(!fs::read_dir(&mount).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("turan-bw-")
-        }));
-        let edit_query = query.clone().with_view_id(format!("edit:{id}"));
+        // Existing trust is reused automatically even though issuance is unchecked on this login.
+        query.invalidate_session();
+        values.insert("remember_device".into(), json!(false));
+        let (_, answered) = login_native_fixture(&query, values.clone());
+        assert!(answered.is_empty());
+        let generation = query.plugin.session.generation();
+        assert!(!query.execute(&AtomicBool::new(false)).unwrap().is_empty());
+        assert!(query.execute(&AtomicBool::new(true)).is_err());
+        assert_eq!(query.plugin.session.generation(), generation);
+        assert!(matches!(
+            query.screen(None, &AtomicBool::new(false)).unwrap(),
+            Screen::Search { .. }
+        ));
+        let detail_query = query
+            .clone()
+            .with_view_id("item:12345678-1234-1234-1234-123456789012".into());
+        let Screen::Detail {
+            actions, fields, ..
+        } = detail_query.screen(None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("detail");
+        };
+        assert_eq!(fields[1].value, "••••••••");
+        let results = detail_query.results(actions).unwrap();
+        let ResultAction::SecureCopy(fetch) = &results[0].action else {
+            panic!("secure copy");
+        };
+        let grant = fetch().unwrap();
+        assert_eq!(grant.text.0, "SYNTHETIC_VAULT_PASSWORD");
+        assert!(grant.valid());
+        let mut create=serde_json::from_value(json!({"name":"Created","username":"new-user","password":"NEW_SYNTHETIC_PASSWORD","uri":"https://new.test","favorite":true})).unwrap();
+        query
+            .screen(Some(("save:new", &create)), &AtomicBool::new(false))
+            .unwrap();
+        let server = query.plugin.directory.join("server.json");
+        let encrypted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&server).unwrap()).unwrap();
+        assert!(!encrypted.to_string().contains("NEW_SYNTHETIC_PASSWORD"));
+        let edit_query = query
+            .clone()
+            .with_view_id("edit:22345678-1234-1234-1234-123456789012".into());
         let Screen::Form { action_id, .. } =
             edit_query.screen(None, &AtomicBool::new(false)).unwrap()
         else {
-            panic!("expected form");
+            panic!("edit form");
         };
-        let edit_values = serde_json::from_value(json!({"name":"Edited Synthetic Login","username":"updated-user","password":"","uri":"","favorite":false})).unwrap();
+        create.insert("password".into(), json!(""));
+        create.insert("name".into(), json!("Edited"));
         edit_query
-            .screen(Some((&action_id, &edit_values)), &AtomicBool::new(false))
-            .unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&server).unwrap()).unwrap();
-        assert_eq!(saved[id]["login"]["password"], "SYNTHETIC_VAULT_PASSWORD");
-        assert_eq!(saved[id]["notes"], "preserve-note");
-        let create = serde_json::from_value(json!({"name":"Created Synthetic Login","username":"new-user","password":"SYNTHETIC_NEW_PASSWORD","uri":"https://example.com","favorite":false})).unwrap();
-        query
-            .screen(Some(("save:new", &create)), &AtomicBool::new(false))
+            .screen(Some((&action_id, &create)), &AtomicBool::new(false))
             .unwrap();
         let delete = serde_json::from_value(json!({"confirm":true})).unwrap();
         query
@@ -2716,14 +2783,53 @@ pub(crate) mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&server).unwrap()).unwrap();
-        assert!(saved.get("22345678-1234-1234-1234-123456789012").is_none());
+        let encrypted: serde_json::Value =
+            serde_json::from_slice(&fs::read(server).unwrap()).unwrap();
+        assert!(
+            encrypted
+                .get("22345678-1234-1234-1234-123456789012")
+                .is_none()
+        );
+        // Closing during an in-flight read preserves the original native session.
+        fs::write(query.plugin.directory.join("read-delay"), b"delay").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancelled.clone();
+        let worker = query.clone();
+        let task = std::thread::spawn(move || worker.screen(None, &worker_cancel));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !query.plugin.directory.join("read-started").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(query.plugin.directory.join("read-started").exists());
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(task.join().unwrap().is_err());
+        fs::remove_file(query.plugin.directory.join("read-delay")).unwrap();
+        assert_eq!(query.plugin.session.generation(), generation);
         query.invalidate_session();
         assert!(!grant.valid());
-        assert!(matches!(
-            query.screen(None, &AtomicBool::new(false)).unwrap(),
-            Screen::Form { .. }
-        ));
+        let data = crate::plugin_install::data_directory(&query.plugin.directory);
+        assert!(data.starts_with(root.path().canonicalize().unwrap()));
+        assert!(data.join("remembered-email.json").is_file());
+        let forget_query = query.clone().with_view_id("forget-device".into());
+        forget_query
+            .screen(Some(("forget_device", &values)), &AtomicBool::new(false))
+            .unwrap();
+        let (context, _) = crate::plugin_device::Context::prepare(
+            &crate::plugin_secrets::Keychain,
+            &query.plugin.manifest.id,
+            &query.plugin.directory,
+            &values,
+            &query.plugin.preferences,
+            true,
+        )
+        .unwrap();
+        context
+            .revoke(
+                &crate::plugin_secrets::Keychain,
+                &query.plugin.manifest.id,
+                &query.plugin.directory,
+            )
+            .unwrap();
     }
     #[test]
     fn unlock_only_api_credentials_are_not_read_or_sent_during_vault_operations() {
@@ -2781,18 +2887,25 @@ pub(crate) mod tests {
         query.plugin.manifest.volatile_session = true;
         query.plugin.manifest.interactive_auth = true;
         query.plugin.manifest.timeout_ms = 120000;
-        let cli = query.plugin.directory.join("synthetic-email-cli");
-        fs::copy(query.plugin.directory.join("synthetic-bw"), &cli).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-        query.plugin.preferences = serde_json::from_value(json!({"auth_mode":"password","bw_path":cli,"server_url":"https://vault.bitwarden.com","timeout_minutes":5.0})).unwrap();
+        query.view_id = Some("vault".into());
+        query.plugin.manifest.memory_only_session = true;
+        query.plugin.manifest.read_only_views = vec![
+            "vault".into(),
+            "item:".into(),
+            "edit:".into(),
+            "new".into(),
+            "delete:".into(),
+        ];
+        query.plugin.manifest.read_only_actions = vec!["search".into()];
+        query.plugin.manifest.remember_device = true;
+        query.plugin.preferences = serde_json::from_value(json!({"auth_mode":"password","server_url":"https://vault.bitwarden.com","timeout_minutes":5.0})).unwrap();
         let values = serde_json::from_value(json!({"server":"https://vault.bitwarden.eu","email":"synthetic@example.test","password":"SYNTHETIC_MASTER","method":"0"})).unwrap();
         (root, query, values)
     }
     #[test]
-    #[ignore = "Real encrypted storage, synthetic email/MFA/device flow; requires TURAN_BITWARDEN_TEST_DIR"]
+    #[ignore = "Native direct API, synthetic email/MFA/device flow; requires TURAN_BITWARDEN_TEST_DIR"]
     fn interactive_email_verification_round_trip() {
-        let (_root, query, values) = email_auth_fixture();
+        let (root, query, values) = email_auth_fixture();
         let worker = query.clone();
         let task = std::thread::spawn(move || {
             worker.screen(Some(("unlock", &values)), &AtomicBool::new(false))
@@ -2825,10 +2938,15 @@ pub(crate) mod tests {
             query.screen(None, &AtomicBool::new(false)).unwrap(),
             Screen::Search { .. }
         ));
+        let data = crate::plugin_install::data_directory(&query.plugin.directory);
+        assert!(data.starts_with(root.path().canonicalize().unwrap()));
+        let email: serde_json::Value =
+            serde_json::from_slice(&fs::read(data.join("remembered-email.json")).unwrap()).unwrap();
+        assert_eq!(email, json!({"email":"synthetic@example.test"}));
         query.invalidate_session();
     }
     #[test]
-    #[ignore = "Real encrypted storage; verifies lock cancels a waiting synthetic email challenge"]
+    #[ignore = "Native direct API; verifies lock cancels a waiting synthetic email challenge"]
     fn interactive_email_verification_is_cancelled_by_lock() {
         let (_root, query, values) = email_auth_fixture();
         let worker = query.clone();
@@ -2850,6 +2968,96 @@ pub(crate) mod tests {
         assert!(task.join().unwrap().is_err());
         assert!(query.auth_info().is_none());
         assert!(query.plugin.session.state.lock().unwrap().is_none());
+    }
+    #[test]
+    #[ignore = "Native Keychain + cancelled direct API login; synthetic credentials only"]
+    fn rejected_device_token_is_removed_before_a_cancelled_verification() {
+        let (_root, query, mut values) = email_auth_fixture();
+        values.insert("remember_device".into(), json!(true));
+        let (context, _) = crate::plugin_device::Context::prepare(
+            &crate::plugin_secrets::Keychain,
+            &query.plugin.manifest.id,
+            &query.plugin.directory,
+            &values,
+            &query.plugin.preferences,
+            false,
+        )
+        .unwrap();
+        context
+            .finish(
+                &crate::plugin_secrets::Keychain,
+                &query.plugin.manifest.id,
+                &query.plugin.directory,
+                Some(crate::plugin_security::Secret(
+                    "BAD_SYNTHETIC_REMEMBER_TOKEN".into(),
+                )),
+                false,
+                true,
+            )
+            .unwrap();
+        values.insert("remember_device".into(), json!(false));
+        let worker = query.clone();
+        let submitted = values.clone();
+        let task = std::thread::spawn(move || {
+            worker.screen(Some(("unlock", &submitted)), &AtomicBool::new(false))
+        });
+        let until = Instant::now() + Duration::from_secs(20);
+        while query.auth_info().is_none() && !task.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(query.auth_info().is_some());
+        let (_, payload) = crate::plugin_device::Context::prepare(
+            &crate::plugin_secrets::Keychain,
+            &query.plugin.manifest.id,
+            &query.plugin.directory,
+            &values,
+            &query.plugin.preferences,
+            false,
+        )
+        .unwrap();
+        assert!(!payload.0.contains("BAD_SYNTHETIC_REMEMBER_TOKEN"));
+        query.invalidate_session();
+        assert!(task.join().unwrap().is_err());
+        context
+            .revoke(
+                &crate::plugin_secrets::Keychain,
+                &query.plugin.manifest.id,
+                &query.plugin.directory,
+            )
+            .unwrap();
+    }
+    #[test]
+    #[ignore = "Removes only orphaned synthetic native-test Keychain records, attributes only"]
+    fn cleanup_orphaned_native_fixture_records() {
+        use security_framework::{
+            item::{ItemClass, ItemSearchOptions, Limit},
+            passwords::delete_generic_password,
+        };
+        let service = "app.turan.plugin.fixture";
+        let entries = match ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(service)
+            .limit(Limit::All)
+            .load_attributes(true)
+            .search()
+        {
+            Ok(e) => e,
+            Err(e) if e.code() == -25300 => return,
+            Err(_) => panic!("Fixture metadata unavailable"),
+        };
+        for entry in entries {
+            if let Some(account) = entry.simplify_dict().and_then(|a| a.get("acct").cloned()) {
+                if let Ok(parts) = serde_json::from_str::<Vec<String>>(&account) {
+                    if parts.len() == 2
+                        && parts[0].ends_with("/native-test/plugins/bitwarden")
+                        && !Path::new(&parts[0]).exists()
+                        && parts[1].starts_with("remember-device:")
+                    {
+                        delete_generic_password(service, &account).unwrap();
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn optional_api_credentials_do_not_block_changing_the_password_login_server() {

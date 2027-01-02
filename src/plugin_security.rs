@@ -26,6 +26,23 @@ impl Drop for Secret {
     }
 }
 
+pub fn wipe_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(m) => m.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JsonSecret(pub serde_json::Value);
+impl Drop for JsonSecret {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Update {
