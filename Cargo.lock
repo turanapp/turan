@@ -6540,7 +6540,7 @@ dependencies = [
 
 [[package]]
 name = "turan"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "accessibility-sys",
  "block2",
@@ -6548,6 +6548,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "core-graphics 0.24.0",
  "futures",
+ "getrandom 0.2.17",
  "global-hotkey",
  "gpui",
  "gpui-component",

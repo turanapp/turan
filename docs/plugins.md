@@ -600,3 +600,35 @@ Detail screens may provide an optional `fields` array of `{ "label": "Username",
 from Markdown and actions. At most 16 fields are accepted, with labels up to 100
 characters and values up to 8192 bytes. Password fields must remain masked; use
 secure-copy/reveal actions to request sensitive values only on activation.
+
+
+### Memory-only vaults and remembered MFA devices
+
+`memory_only_session: true` requires `volatile_session: true`. It skips the encrypted
+scratch image for clients that keep all keys, tokens and vault state in native memory
+and pipes. It is a declaration, not an OS sandbox: these clients must never write
+session data to the ordinary temporary directory. Legacy clients retain the encrypted
+scratch requirement by default. The same generation, security epoch, monotonic timeout,
+clipboard and lock/sleep rules apply to both implementations.
+
+`remember_device: true` additionally requires `interactive_auth: true`. On an explicit
+`submit/unlock` in password mode, the host supplies a `device` string containing JSON
+with a stable random `id` and an optional two-factor remember `token`. These are scoped
+in native Keychain to the plugin installation, normalized HTTPS server and email from
+the submitted `server` and `email` fields. A `remember_device` boolean opts into issuing
+new trust; an already saved token is reused automatically. A `submit/forget_device`
+form with server/email removes that scope. No master password or vault decryption key
+belongs in this record.
+
+The final volatile envelope may include `device_token` (string or null) and
+`device_token_rejected` (boolean). A new token is accepted only after a successful
+explicit unlock, opt-in, session commit and cancellation/generation/epoch checks.
+The host bounds its local lifetime to 30 days and rolls it back if revocation occurs
+during a blocking Keychain write. Existing tokens are not renewed merely by activity.
+A client may emit the exact fixed frame `{"turan_device_token_rejected":true}` during
+interactive unlock to remove rejected trust immediately, even if the user subsequently
+cancels verification. It carries no credential or scope supplied by the plugin.
+Keychain errors fail closed; there is no preferences or file fallback.
+
+These fields require Turan 0.6.0 or later. Older hosts, including Turan 0.5.0,
+reject them rather than running a less protected fallback.

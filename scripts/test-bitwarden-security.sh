@@ -15,3 +15,6 @@ cargo test --offline plugin_scratch::guardian_tests::dead_guardian_is_detected_a
 cargo test --offline plugins::tests::secure_bitwarden_protocol_round_trip -- --ignored --exact
 cargo test --offline plugins::tests::interactive_email_verification_round_trip -- --ignored --exact
 cargo test --offline plugins::tests::interactive_email_verification_is_cancelled_by_lock -- --ignored --exact
+
+cargo test --offline plugins::tests::rejected_device_token_is_removed_before_a_cancelled_verification -- --ignored --exact
+cargo test --offline plugins::tests::cleanup_orphaned_native_fixture_records -- --ignored --exact

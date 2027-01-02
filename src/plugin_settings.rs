@@ -1,5 +1,6 @@
 use crate::{
     appearance::Palette,
+    command_icons::Symbol,
     plugin_install::{self as manager, Candidate, RegistryEntry, Repository, UpdateAvailability},
     plugins::{Plugin, Plugins},
 };
@@ -7,7 +8,8 @@ use gpui::{
     Context, Entity, IntoElement, Render, Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::{
-    Sizable,
+    ActiveTheme, Disableable, Sizable,
+    button::{Button, ButtonVariants},
     input::{Input, InputState},
     switch::Switch,
 };
@@ -52,6 +54,7 @@ pub struct PluginSettings {
     _poll: Task<()>,
     message: Option<(String, bool)>,
     editor: Option<(String, Entity<crate::plugin_form::PluginForm>)>,
+    scroll: gpui::ScrollHandle,
     _submit: Option<Subscription>,
     _updates: Subscription,
 }
@@ -94,6 +97,7 @@ impl PluginSettings {
             _poll: poll,
             message: None,
             editor: None,
+            scroll: Default::default(),
             _submit: None,
             _updates: updates,
         }
@@ -244,6 +248,17 @@ impl PluginSettings {
         );
     }
     fn configure(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let collapse = self
+            .editor
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id);
+        self.close_editor(window, cx);
+        if collapse {
+            return;
+        }
         let Some(plugin) = self
             .plugins
             .read(cx)
@@ -261,11 +276,19 @@ impl PluginSettings {
                 window,
                 cx,
             )
+            .with_external_submit()
         });
         self._submit = Some(cx.subscribe_in(
             &form,
             window,
-            |this, _, event: &crate::plugin_form::Submit, window, cx| {
+            |this, submitted, event: &crate::plugin_form::Submit, window, cx| {
+                if this
+                    .editor
+                    .as_ref()
+                    .is_none_or(|(_, form)| form != submitted)
+                {
+                    return;
+                }
                 let Some((id, _)) = &this.editor else {
                     return;
                 };
@@ -290,7 +313,45 @@ impl PluginSettings {
         ));
         self.editor = Some((id, form));
         self.message = None;
+        // Reveal this card after its expanded content has been laid out.
+        cx.on_next_frame(window, |this, _, cx| {
+            if let Some((id, _)) = &this.editor {
+                if let Some(index) = this
+                    .plugins
+                    .read(cx)
+                    .entries()
+                    .iter()
+                    .position(|p| p.manifest.id == *id)
+                {
+                    // The Installed toolbar precedes the plugin cards.
+                    this.scroll.scroll_to_top_of_item(index + 1);
+                }
+            }
+            cx.notify();
+        });
         cx.notify();
+    }
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._submit = None;
+        if let Some((_, form)) = self.editor.take() {
+            self.message = None;
+            form.update(cx, |form, cx| form.clear_secret_inputs(window, cx));
+        }
+        cx.notify();
+    }
+    fn save_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.busy {
+            if let Some((_, form)) = self.editor.clone() {
+                let error = form.update(cx, |form, cx| {
+                    form.submit(cx);
+                    form.validation_error().map(str::to_owned)
+                });
+                if let Some(error) = error {
+                    self.message = Some((error, false));
+                }
+                cx.notify();
+            }
+        }
     }
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if self.busy {
@@ -375,13 +436,18 @@ impl Render for PluginSettings {
         let entries = self.plugins.read(cx).entries();
         let errors = self.plugins.read(cx).errors();
         let busy = self.busy;
+        let active_editor = self
+            .editor
+            .clone()
+            .filter(|_| self.tab == Tab::Installed && self.review.is_none());
+        let editing = active_editor.is_some();
         div().size_full().min_h_0().flex().flex_col().gap(px(10.)).text_size(px(13.)).line_height(px(19.))
             .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Plugins"))
             .child(div().flex().items_center().gap(px(8.)).children([(Tab::Discover,"Discover"),(Tab::Installed,"Installed"),(Tab::Github,"Add from GitHub")].into_iter().map(|(tab,label)|{
-                button(palette,label,label).when(self.tab==tab,|button|button.bg(palette.surface(palette.selected))).on_click(cx.listener(move |this,_,_,cx|{this.tab=tab;if !this.busy { this.review=None; if tab==Tab::Github { this.github_target=None; } }cx.notify();}))
+                button(palette,label,label).when(self.tab==tab,|button|button.bg(palette.surface(palette.selected))).on_click(cx.listener(move |this,_,window,cx|{if this.tab!=tab {this.close_editor(window,cx);}this.tab=tab;if !this.busy { this.review=None; if tab==Tab::Github { this.github_target=None; } }cx.notify();}))
             })).child(button(palette,"refresh","Check Updates").opacity(if busy{0.5}else{1.}).on_click(cx.listener(|this,_,_,cx|this.refresh(cx)))))
             .child(div().text_size(px(11.)).text_color(rgb(palette.muted)).child("Plugins run local code with your account's access; declared permissions are informational, not a sandbox. Downloads never run installation scripts."))
-            .child(div().id("plugin-settings-content").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(8.))
+            .child(div().id("plugin-settings-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).flex().flex_col().gap(px(8.))
                 .when(self.review.is_none() && self.tab==Tab::Discover,|panel|{
                     panel.child(div().text_size(px(11.)).text_color(rgb(palette.muted)).child(format!("Official registry · {}",manager::REGISTRY_URL)))
                         .when(self.catalog.is_empty(),|panel|panel.child("No catalog loaded. Check Updates to retry; GitHub installation remains available."))
@@ -410,10 +476,11 @@ impl Render for PluginSettings {
                 .when(self.review.is_none() && self.tab==Tab::Installed,|panel|panel
                     .child(div().flex().gap(px(8.)).child(button(palette,"open-plugins","Open Plugins Folder").on_click(cx.listener(|this,_,_,cx|{
                         this.message=crate::plugins::plugin_directory().and_then(|path|{std::fs::create_dir_all(&path)?;crate::applications::open_target(path,false)}).err().map(|e|(e.to_string(),false));cx.notify();
-                    }))).child(button(palette,"reload-plugins","Reload Local Plugins").on_click(cx.listener(|this,_,_,cx|{if this.busy{return;}this.plugins.update(cx,|plugins,cx|{plugins.reload();cx.notify();});this.editor=None;this._submit=None;cx.notify();}))))
+                    }))).child(button(palette,"reload-plugins","Reload Local Plugins").on_click(cx.listener(|this,_,window,cx|{if this.busy{return;}this.close_editor(window,cx);this.plugins.update(cx,|plugins,cx|{plugins.reload();cx.notify();});cx.notify();}))))
                     .when(entries.is_empty(),|panel|panel.child("No plugins installed. Discover official plugins or add a GitHub repository."))
                     .children(entries.iter().cloned().map(|plugin|{
                         let id=plugin.manifest.id.clone();let toggle_id=id.clone();let configure_id=id.clone();
+                        let expanded = self.editor.as_ref().filter(|(current,_)| current==&id).map(|(_,form)|form.clone());
                         let record=manager::receipt(&plugin.directory).ok().flatten();
                         let source=record.as_ref().map(|r|r.repository.url()).unwrap_or_else(||"Local folder · no update source".into());
                         let candidate=self.updates.get(&id).cloned();let rollback=manager::has_backup(&plugin.directory);
@@ -426,12 +493,12 @@ impl Render for PluginSettings {
                             .when_some(self.checked.get(&id).cloned(),|card,status|card.child(div().text_size(px(11.)).text_color(rgb(palette.muted)).child(status)))
                             .child(div().flex().flex_wrap().gap(px(8.))
                                 .child(button(palette,format!("check-{id}"),"Check Updates").opacity(if busy{0.5}else{1.}).on_click(cx.listener(move |this,_,_,cx|this.check_plugin(check.clone(),cx))))
-                                .when(!plugin.manifest.preferences.is_empty(),|row|row.child(button(palette,format!("configure-{id}"),"Configure").on_click(cx.listener(move |this,_,window,cx|this.configure(configure_id.clone(),window,cx)))))
+                                .when(!plugin.manifest.preferences.is_empty(),|row|row.child(button(palette,format!("configure-{id}"),"Configure").flex().items_center().gap(px(5.)).when(expanded.is_some(),|button|button.bg(palette.surface(palette.selected))).child(if expanded.is_some(){Symbol::ChevronDown}else{Symbol::ChevronRight}.glyph(12.,cx.theme().is_dark())).on_click(cx.listener(move |this,_,window,cx|this.configure(configure_id.clone(),window,cx)))))
                                 .when_some(candidate,|row,candidate|row.child(button(palette,format!("update-{id}"),if record.is_none() {"Review & Connect"}else{"Review Update"}).on_click(cx.listener(move |this,_,_,cx|{if !this.busy{this.review=Some(Review::Package(Box::new(candidate.clone())));this.message=None;cx.notify();}}))))
                                 .when(rollback,|row|row.child(button(palette,format!("rollback-{id}"),"Previous Version").on_click(cx.listener(move |this,_,_,cx|{if !this.busy{this.review=Some(Review::Rollback(previous.clone()));cx.notify();}}))))
                                 .child(button(palette,format!("remove-{id}"),"Remove").on_click(cx.listener(move |this,_,_,cx|{if !this.busy{this.review=Some(Review::Remove(remove.clone()));cx.notify();}}))))
+                            .when_some(expanded,|card,form|card.child(div().mt(px(5.)).pt(px(10.)).border_t_1().border_color(palette.divider()).child(form)))
                     }))
-                    .when_some(self.editor.clone(),|panel,(id,form)|panel.child(card(palette).child(format!("Settings · {id}")).child(form)))
                     .children(errors.into_iter().map(|error|div().text_size(px(12.)).text_color(rgb(palette.error)).child(error))))
                 .when_some(self.review.clone(),|panel,review|{
                     let (title,description,source,permissions,notes)=match review{
@@ -447,7 +514,16 @@ impl Render for PluginSettings {
                         .child(div().flex().gap(px(8.)).child(button(palette,"confirm-plugin","Confirm").opacity(if busy{0.5}else{1.}).on_click(cx.listener(|this,_,_,cx|this.confirm(cx)))).child(button(palette,"cancel-plugin","Cancel").on_click(cx.listener(|this,_,_,cx|{if !this.busy{this.review=None;cx.notify();}})))))
                 })
                 .when(busy,|panel|panel.child(div().text_size(px(12.)).text_color(rgb(palette.muted)).child("Working…")))
-                .when_some(self.message.clone(),|panel,(message,success)|panel.child(div().text_size(px(12.)).text_color(rgb(if success{palette.success}else{palette.error})).child(message))))
+                .when(!editing,|panel|panel.when_some(self.message.clone(),|panel,(message,success)|panel.child(div().text_size(px(12.)).text_color(rgb(if success{palette.success}else{palette.error})).child(message)))))
+            .when_some(active_editor,|panel,(id,_)| {
+                let name=entries.iter().find(|p|p.manifest.id==id).map(|p|p.manifest.name.clone()).unwrap_or(id);
+                panel.child(div().id("plugin-configure-actions").flex_shrink_0().flex().items_center().justify_between().gap(px(12.)).pt(px(10.)).border_t_1().border_color(palette.divider())
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(div().text_size(px(12.)).child(format!("{name} settings")))
+                        .when_some(self.message.clone(),|panel,(message,success)|panel.child(div().id("plugin-configure-status").max_h(px(60.)).overflow_y_scroll().text_size(px(11.)).text_color(rgb(if success{palette.success}else{palette.error})).child(message))))
+                    .child(div().flex_shrink_0().flex().items_center().gap(px(8.))
+                        .child(Button::new("close-plugin-configure").small().label("Close").on_click(cx.listener(|this,_,window,cx|this.close_editor(window,cx))))
+                        .child(Button::new("save-plugin-configure").small().primary().label("Save").disabled(busy).on_click(cx.listener(|this,_,_,cx|this.save_editor(cx))))))
+            })
     }
 }
 fn card(palette: Palette) -> gpui::Div {
@@ -459,6 +535,7 @@ fn card(palette: Palette) -> gpui::Div {
         .bg(palette.surface(palette.card))
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .gap(px(5.))
 }
 fn button(
